@@ -21,7 +21,7 @@ The published package depends only on **NumPy**; **`import OpenImageIO`** and **
 PyPI redistribution is **deferred** (see project policy). Until then, pin a **git tag**:
 
 ```bash
-pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.7.0"
+pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.8.0"
 ```
 
 **Recent highlights:**
@@ -32,6 +32,7 @@ pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.7.0"
 - `v0.5.0` — `.mxf` decode, essence-routed via ffprobe: editorial (ProRes/DNxHD) → `FFmpegReader`; ARRIRAW-in-MXF (ALEXA 35) → `ArriRawReader` single-file path → `ACES2065-1`; Sony X-OCN / unclassifiable → `UnsupportedFileError`.
 - `v0.6.0` — `assume_source` is **fill-unknown-only**: an authoritative declared `source_colorspace` (raw, embedded) wins over a caller hint; `assume_source` only fills when the file declares `unknown`. Consumers can pass a host colorspace uniformly without corrupting raw decodes.
 - `v0.7.0` — Decoder binaries found **without environment setup**: ffmpeg/ffprobe/art-cmd are looked up on `PATH`, next to the running interpreter (a conda env's `bin`, which Flame/hook processes don't have on `PATH`), and — for art-cmd on macOS — the newest `/Applications/art-cmd_*/bin/art-cmd`. `FORGE_FFMPEG_PATH` / `FORGE_FFPROBE_PATH` / `FORGE_ARRI_ART_PATH` remain authoritative overrides. `*UnavailableError` messages list every location searched.
+- `v0.8.0` — Clip timecode + length for camera originals: new canonical key **`frame_count`**; ARRIRAW `timecode` filled from the clip's start frame (verified on ALEXA 35 MXF against the camera ALE and MXF header); ARRI `read_metadata` exports only the first frame's metadata (≈4 min → ≈0.3 s for an 82 s clip over NFS); `raw_header["clip_identity"]` (`clip_name`, `reel_name`, `camera_index`, `camera_serial`) for ARRI, RED and (reel only) ffmpeg containers.
 
 For private forks, substitute the repo URL; SSH works the same way (`git+ssh://git@github.com/...`). Internal indices (devpi, Artifactory, GitHub Packages) are fine if your org already uses one—this package does not require a specific host.
 
@@ -74,7 +75,11 @@ For private forks, substitute the repo URL; SSH works the same way (`git+ssh://g
 
 ### §4 Canonical metadata
 
-Frozen keys: `resolution`, `pixel_aspect`, `timecode`, `framerate` — **always present**; value is **`None`** when the format cannot supply it (e.g. JPEG timecode).
+Frozen keys: `resolution`, `pixel_aspect`, `timecode`, `framerate`, `frame_count` (v0.8.0+) — **always present**; value is **`None`** when the format cannot supply it (e.g. JPEG timecode).
+
+- **`timecode`** is the clip's **start** timecode (`HH:MM:SS:FF`, `;` before frames when drop-frame): ffmpeg containers from the stream/format `timecode` tag; RED from `Abs TC`; ARRIRAW (v0.8.0+) from ART-CMD's `Clip Info.clipStartFrameNumber` at the `Project Rate` timebase, with the MXF header timecode (ffprobe) as fallback. ARRI's per-frame timecode is not used — on ALEXA 35 it runs ahead of the clip start.
+- **`frame_count`** is the length of the clip the file belongs to: ffmpeg/MXF from ffprobe (`nb_frames`, else duration × rate); RED from `Total Frames`; `.ari`/`.arx` from the number of sibling frame files. `None` for single still files (OIIO) — a sequence's length belongs to its pattern, not one frame.
+- **`raw_header["clip_identity"]`** (v0.8.0+, camera originals and containers): `{clip_name, reel_name, camera_index, camera_serial}`, every key present, `None` when unknown. ARRI: `Slate Info.clipName/reelName/cameraIndex` + `Camera Device.cameraSerialNumber`. RED: `Clip Name` (segment `_NNN.R3D` suffix stripped), `CamReelID` (else `Reel`), `Camera`, `Camera PIN`. ffmpeg: `reel_name` tag only. `raw_header` stays outside the semver contract, but these keys are kept stable.
 
 ### §5 Readers
 

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.8.0
+
+**Clip timecode, frame count and clip identity for camera originals** (#6).
+
+Checked against ALEXA 35 ARRIRAW-in-MXF from the GV90 job: `B_0007C015_260705_124713_a1F4M` (start `09:06:03:23`, 1965 frames — camera ALE, MXF header and editorial's XML agree) and `B_0008C002_260705_150506_a1F4M` (`09:13:15:00`, 2607 frames). Both now report exactly that; v0.7.0 returned `timecode=None`.
+
+- **New canonical key `frame_count`** (additive, always present): ffmpeg containers and MXF from ffprobe (`nb_frames`, else duration × rate); RED from REDline `Total Frames`; `.ari`/`.arx` from the count of sibling frame files; `None` for OIIO single files.
+- **ARRIRAW `timecode`**: start timecode from ART-CMD `Clip Info.clipStartFrameNumber` at the `Project Rate` timebase (nearest integer base, `dropframe` honoured), MXF header `timecode` (ffprobe) as fallback. ALEXA 35's per-frame `frameBasedMetadata` timecode is ignored — it runs 984 frames (41 s) ahead of the clip start on these clips. New `forge_io._timecode.frames_to_timecode` (SMPTE drop-frame for 29.97/59.94).
+- **ARRI `read_metadata` is ~800× faster on MXF over NFS**: ART-CMD's `export` now runs with `--start 0 --duration 1`. A full export walked every frame (3 min 55 s and 2.7 MB of per-frame JSON for the 82 s clip); now ≈0.3 s. Consequence: `raw_header["art_cmd_export"]` holds the clip-level sets plus **only the first frame's** dynamic metadata, and its `Clip Info.clipDuration` is `1` — use canonical `frame_count`.
+- **ARRI `read()`** metadata now carries `timecode` / `framerate` / `frame_count` / `pixel_aspect` for MXF (one extra ffprobe, ~20 ms) and `frame_count` for `.ari`/`.arx`.
+- **`raw_header["clip_identity"]`** = `{clip_name, reel_name, camera_index, camera_serial}` (all keys present, `None` when unknown) — ARRI from `Slate Info` + `Camera Device` (ALE `Name` / `Reel_name` / `Camera_index` / `Camera_sn` equivalents); RED from `Clip Name` (REDline alternates between the camera clip name and the first segment's filename, so a `_NNN.R3D` suffix is stripped), `CamReelID` (else `Reel`), `Camera`, `Camera PIN`; ffmpeg containers: `reel_name` tag only. ARRI MXF also gets `raw_header["mxf_timecode"]` (the header TC, for cross-checking).
+
 ## v0.7.0
 
 **Decoder binaries found without environment setup** (#8).

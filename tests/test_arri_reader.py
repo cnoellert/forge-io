@@ -451,6 +451,9 @@ def test_live_arriraw_mxf_decodes_one_frame_to_aces_ap0_linear(
     assert img.source_colorspace == "ACES2065-1"
     assert img.bit_depth == 16
     assert np.all(np.isfinite(img.pixels))
+    # read() carries the container's clip facts too (ffprobe, no extra ART-CMD call).
+    assert img.metadata["timecode"] is not None
+    assert img.metadata["frame_count"] and img.metadata["frame_count"] > 10
 
 
 def test_live_arriraw_mxf_metadata_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -462,5 +465,21 @@ def test_live_arriraw_mxf_metadata_only(monkeypatch: pytest.MonkeyPatch) -> None
     assert "art_cmd_export" in meta.raw_header
     assert meta.resolution is not None
     assert meta.metadata["framerate"] and meta.metadata["framerate"] > 0
+    assert meta.metadata["timecode"] is not None
+    assert meta.metadata["frame_count"] and meta.metadata["frame_count"] > 0
+    assert meta.metadata["timecode"] == meta.raw_header["mxf_timecode"]
+    ident = meta.raw_header["clip_identity"]
+    assert ident["clip_name"] == clip.resolve().stem
+    if clip.resolve().name == "B_0007C015_260705_124713_a1F4M.mxf":
+        # Known facts: camera ALE, MXF header and editorial XML agree.
+        assert meta.metadata["timecode"] == "09:06:03:23"
+        assert meta.metadata["frame_count"] == 1965
+        assert meta.resolution == (4608, 3164)
+        assert ident == {
+            "clip_name": "B_0007C015_260705_124713_a1F4M",
+            "reel_name": "B_0007_1F4M",
+            "camera_index": "B_",
+            "camera_serial": "66262",
+        }
 
 

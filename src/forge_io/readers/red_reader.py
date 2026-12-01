@@ -56,13 +56,14 @@ only and parses its ``Key:\\tValue`` text — no EXR written.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from forge_io._types import ImageMetadata, merge_canonical
+from forge_io._types import ImageMetadata, clip_identity, merge_canonical
 from forge_io.exceptions import ImageDecodeError, RedSdkUnavailableError
 from forge_io.readers._base import Reader, ReaderDecode
 
@@ -353,6 +354,7 @@ def _canonical_from_redline_fields(
     # Canonical timecode is the absolute / TOD TC; Edge TC remains accessible
     # through raw_header.
     timecode = fields.get("Abs TC") or None
+    frame_count = _int("Total Frames")
 
     canonical = merge_canonical(
         None,
@@ -360,8 +362,32 @@ def _canonical_from_redline_fields(
         pixel_aspect=pixel_aspect,
         timecode=timecode,
         framerate=framerate,
+        frame_count=frame_count,
     )
     return canonical, resolution
+
+
+_R3D_SEGMENT_SUFFIX_RE = re.compile(r"(?:_\d{3})?\.r3d$", re.IGNORECASE)
+
+
+def _clip_identity_from_redline_fields(fields: dict[str, str]) -> dict[str, Any]:
+    """``raw_header["clip_identity"]`` from REDline ``--printMeta 1`` fields.
+
+    ``clip_name`` is the camera clip name (like ARRI's ``clipName``). REDline
+    reports ``Clip Name`` either as that (``A005_C001_0819CM``) or as the first
+    segment's filename (``A005_C001_0819CM_001.R3D``) from run to run, so a
+    ``_NNN.R3D`` / ``.R3D`` suffix is stripped. ``reel_name`` is ``CamReelID``
+    (camera letter + reel, e.g. ``A051``), else ``Reel``; ``camera_index`` is
+    ``Camera``; ``camera_serial`` is ``Camera PIN``. Every REDline field stays
+    in ``raw_header["redline_meta"]``.
+    """
+    clip = _R3D_SEGMENT_SUFFIX_RE.sub("", fields.get("Clip Name") or "")
+    return clip_identity(
+        clip_name=clip,
+        reel_name=fields.get("CamReelID") or fields.get("Reel"),
+        camera_index=fields.get("Camera"),
+        camera_serial=fields.get("Camera PIN"),
+    )
 
 
 def _metadata_via_redline(redline: Path, path: Path) -> ImageMetadata:
@@ -380,7 +406,10 @@ def _metadata_via_redline(redline: Path, path: Path) -> ImageMetadata:
         bit_depth=16,
         resolution=resolution,
         metadata=canonical,
-        raw_header={"redline_meta": fields},
+        raw_header={
+            "redline_meta": fields,
+            "clip_identity": _clip_identity_from_redline_fields(fields),
+        },
     )
 
 

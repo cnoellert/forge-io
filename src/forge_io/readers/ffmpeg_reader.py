@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_io._discovery import find_binary
-from forge_io._types import UNKNOWN_COLORSPACE, ImageMetadata, merge_canonical
+from forge_io._types import UNKNOWN_COLORSPACE, ImageMetadata, clip_identity, merge_canonical
 from forge_io.exceptions import FFmpegUnavailableError, ImageDecodeError
 from forge_io.readers._base import Reader, ReaderDecode
 
@@ -207,6 +207,18 @@ def _frame_count(
     return None
 
 
+def _tag(vstream: dict[str, Any], doc: dict[str, Any], key: str) -> str | None:
+    """A string tag from the video stream, else any other stream, else the format."""
+    streams = [vstream] + [s for s in doc.get("streams") or [] if isinstance(s, dict)]
+    for tags in [s.get("tags") or {} for s in streams] + [
+        (doc.get("format") or {}).get("tags") or {}
+    ]:
+        v = tags.get(key)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
 def _timecode(vstream: dict[str, Any], doc: dict[str, Any]) -> str | None:
     """Prefer the stream timecode tag, fall back to the container/format tag."""
     for tags in (vstream.get("tags") or {}, (doc.get("format") or {}).get("tags") or {}):
@@ -242,9 +254,11 @@ def _canonical_and_raw(
         pixel_aspect=pixel_aspect,
         timecode=timecode,
         framerate=framerate,
+        frame_count=frame_count,
     )
     raw: dict[str, Any] = {
         "ffprobe": doc,
+        "clip_identity": clip_identity(reel_name=_tag(vstream, doc, "reel_name")),
         "frame_count": frame_count,
         "fps": framerate,
         "codec_name": vstream.get("codec_name"),
