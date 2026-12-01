@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
-
-from forge_io._color import apply_working_space
+from forge_io._assemble import assemble_image
 from forge_io._patterns import resolve_pattern
 from forge_io._registry import get_reader
-from forge_io._resize import fit_pixels, validate_max_size
+from forge_io._resize import validate_max_size
+from forge_io._source import Source, open_source
 from forge_io._types import UNKNOWN_COLORSPACE, Image, ImageMetadata
 from forge_io.exceptions import (
     AmbiguousExrError,
@@ -55,28 +54,12 @@ def read(
     p = Path(path).expanduser().resolve()
     reader = get_reader(p)
     dec = reader.read_pixels(p, frame_index=frame_index, max_size=max_size)
-    pixels = fit_pixels(np.ascontiguousarray(dec.pixels, dtype=np.float32), max_size)
-    resolution = (int(pixels.shape[1]), int(pixels.shape[0]))
-    metadata = dict(dec.metadata)
-    if max_size is not None:
-        metadata["resolution"] = resolution
-    colorspace = dec.source_colorspace
-    if working_space is not None:
-        pixels, colorspace = apply_working_space(
-            pixels,
-            source_colorspace=dec.source_colorspace,
-            working_space=working_space,
-            assume_source=assume_source,
-            ocio_config=ocio_config,
-        )
-    return Image(
-        pixels=pixels,
-        colorspace=colorspace,
-        source_colorspace=dec.source_colorspace,
-        bit_depth=dec.bit_depth,
-        resolution=resolution,
-        metadata=metadata,
-        raw_header=dict(dec.raw_header),
+    return assemble_image(
+        dec,
+        max_size=max_size,
+        working_space=working_space,
+        assume_source=assume_source,
+        ocio_config=ocio_config,
     )
 
 
@@ -99,6 +82,39 @@ def read_frame(
     )
 
 
+def open(  # noqa: A001 - deliberate, like gzip.open / av.open
+    path_or_pattern: str | Path,
+    *,
+    working_space: str | None = None,
+    assume_source: str | None = None,
+    ocio_config: str | Path | None = None,
+) -> Source:
+    """Open a movie, camera-raw clip, image sequence or still once; read frames by index.
+
+    Returns a :class:`Source` (also a context manager)::
+
+        with forge_io.open("ref.mov") as src:
+            src.frame_count, src.metadata
+            img = src.frame(120, max_size=1152)
+            for img in src.frames(0, 48, max_size=1152):
+                ...
+
+    ``path_or_pattern`` is a file, or a sequence pattern (``plate.%04d.exr`` /
+    ``plate.[1001-1100].exr``); an ``.ari``/``.arx`` frame opens its whole clip.
+    Movies keep one PyAV decoder alive (``forge-io[av]``; falls back to per-frame
+    ffmpeg without it); raw clips batch :meth:`Source.frames` into one
+    ART-CMD/REDline call per 16 frames. Frames carry the same pixels, colour and
+    ``max_size`` behaviour as :func:`read`; ``working_space`` / ``assume_source``
+    / ``ocio_config`` apply to every frame.
+    """
+    return open_source(
+        path_or_pattern,
+        working_space=working_space,
+        assume_source=assume_source,
+        ocio_config=ocio_config,
+    )
+
+
 def read_metadata(path: str | Path) -> ImageMetadata:
     """Read header metadata without decoding pixels (OIIO uses ``ImageInput`` + ``spec`` only)."""
     p = Path(path).expanduser().resolve()
@@ -118,8 +134,11 @@ __all__ = [
     "RedSdkUnavailableError",
     "SonyUnsupportedError",
     "UnknownColorspaceTransformError",
+    "Source",
     "UnsupportedFileError",
     "UNKNOWN_COLORSPACE",
+    # ``open`` is public (``forge_io.open``) but kept out of ``__all__`` so a
+    # star import can't shadow the builtin ``open`` in the importing module.
     "read",
     "read_frame",
     "read_metadata",

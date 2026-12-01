@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v0.10.0
+
+**Open-once sources for scrubbing and proxy builds: `forge_io.open()`** (#5).
+
+`read()` is one decode per call — a new ffmpeg process plus PNG round-trip per movie frame (~0.16 s), a new ART-CMD export per raw frame. `forge_io.open(path_or_pattern)` returns a `Source` that keeps the decoder alive and serves frames by 0-based index: `src.metadata`, `src.frame_count`, `src.frame(i, *, max_size=None)`, `src.frames(start=0, count=None, *, max_size=None)` (lazy iterator), `src.close()`, context manager.
+
+- **Movies** (`.mov/.mp4/.m4v/.avi/.mkv`, editorial `.mxf`): one **PyAV** decoder per source (new optional extra `forge-io[av]`, `av>=17`). Forward steps within 2 s decode through; other jumps seek to the previous keyframe (backing off if a seek lands past the target). Measured at 1080p: **2.6–4.3 ms per forward step**, 8–28 ms random access, vs 140–190 ms per `read()`. PyAV's YUV→RGB (rgb48) matches the ffmpeg CLI path to ~1e-11 on untagged/BT.709/full-range H.264 and 10/12-bit ProRes, so frames equal `read()` frames. Without PyAV, movies fall back to per-frame `read()` decoding.
+- **Raw clips** (ARRIRAW `.mxf`, `.r3d`): `frame(i)` is one vendor decode; `frames()` decodes in **one ART-CMD / REDline call per 16 frames** (new `Reader.read_range`, chunked to bound temp EXRs). ALEXA 35 at `max_size=1152`: 262 → 87 ms/frame; full-res ≈157 ms/frame. V-RAPTOR R3D full-res: 6 frames 5.95 → 1.80 s.
+- **Sequences**: a printf (`plate.%04d.exr`) or Flame (`plate.[1001-1100].exr`) pattern, indexed over the frame files that exist, in frame-number order (`frame_numbers`, `first_frame`, `frame_path(i)`). Opening any `.ari`/`.arx` frame opens its whole clip as a sequence.
+- **Stills**: a one-frame source.
+- Same pixels, colour and `max_size` as `read()` (shared `_assemble.assemble_image`); `working_space` / `assume_source` / `ocio_config` set at `open()`. `src.metadata.metadata["frame_count"]` is the number of frames served.
+- `open` is exported as `forge_io.open` but deliberately **not** in `__all__`, so `from forge_io import *` can't shadow the builtin.
+
 ## v0.9.0
 
 **Reduced-resolution reads: `max_size` on `read()` / `read_frame()`** (#7).

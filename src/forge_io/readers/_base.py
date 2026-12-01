@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,3 +45,13 @@ class Reader(ABC):
         passes ``frame_index`` for intra-clip frame selection). Readers that
         don't recognize a key should ignore it.
         """
+
+    def read_range(self, path: Path, start: int, count: int, **opts: Any) -> Iterator[ReaderDecode]:
+        """Decode ``count`` consecutive intra-clip frames of a multi-frame file from ``start``.
+
+        Default: one ``read_pixels(frame_index=…)`` per frame. Readers whose
+        backend can decode a range in one call (ART-CMD, REDline) override it.
+        Only meaningful for readers that honour ``frame_index``.
+        """
+        for i in range(start, start + count):
+            yield self.read_pixels(path, **{**opts, "frame_index": i})

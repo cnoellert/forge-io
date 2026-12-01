@@ -79,7 +79,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -333,6 +333,12 @@ def _decode_via_art_cmd(art_cmd: Path, path: Path, max_size: int | None = None) 
     )
 
 
+# Frames per ART-CMD call in a range decode: amortises the ~0.25 s process
+# start-up (1 frame 0.37 s, 24 frames 3.07 s on ALEXA 35) while bounding the
+# temp EXRs on disk (~87 MB each at full 4608x3164 half-float).
+_RANGE_CHUNK = 16
+
+
 def _decode_via_art_cmd_mxf(
     art_cmd: Path, path: Path, frame_index: int = 0, max_size: int | None = None
 ) -> ReaderDecode:
@@ -346,53 +352,76 @@ def _decode_via_art_cmd_mxf(
     """
     if frame_index < 0:
         raise ValueError(f"frame_index must be >= 0, got {frame_index}")
-    with tempfile.TemporaryDirectory(prefix="forge-io-arri-mxf-") as tmp:
-        tmp_dir = Path(tmp)
-        _run_art_cmd(
-            art_cmd,
-            [
-                "process",
-                *_size_args(art_cmd, str(path), path, max_size),
-                "--input",
-                str(path),
-                "--start",
-                str(frame_index),
-                "--duration",
-                "1",
-                "--target-colorspace",
-                _ART_TARGET_COLORSPACE,
-                "--video-codec",
-                _ART_VIDEO_CODEC,
-                "--render-platform",
-                _ART_RENDER_PLATFORM,
-                "--output",
-                str(tmp_dir / "%07d.exr"),
-                "--logpath",
-                "",
-            ],
-            cwd=tmp_dir,
-        )
-        exrs = sorted(tmp_dir.glob("*.exr"))
-        if not exrs:
-            raise ImageDecodeError(path, "art-cmd produced no EXR output")
-        pixels, bits, res, raw = _read_decoded_exr(exrs[0])
+    return next(_decode_range_art_cmd_mxf(art_cmd, path, frame_index, 1, max_size))
+
+
+def _decode_range_art_cmd_mxf(
+    art_cmd: Path, path: Path, start: int, count: int, max_size: int | None = None
+) -> Iterator[ReaderDecode]:
+    """Decode ``count`` consecutive MXF frames from ``start``, ``_RANGE_CHUNK`` per ART-CMD call.
+
+    Yields one ``ReaderDecode`` per frame, in order. Each chunk's EXRs live in
+    their own temp dir, removed once the chunk has been read back.
+    """
+    if start < 0:
+        raise ValueError(f"start must be >= 0, got {start}")
+    if count < 1:
+        return
     probed = _mxf_probe_canonical(path)
-    meta = merge_canonical(
-        None,
-        resolution=res,
-        pixel_aspect=1.0,
-        timecode=probed.get("timecode"),
-        framerate=probed.get("framerate"),
-        frame_count=probed.get("frame_count"),
-    )
-    return ReaderDecode(
-        pixels=pixels,
-        source_colorspace=_ART_SOURCE_COLORSPACE,
-        bit_depth=bits,
-        resolution=res,
-        metadata=meta,
-        raw_header=raw,
-    )
+    size_args = _size_args(art_cmd, str(path), path, max_size)
+    for chunk_start in range(start, start + count, _RANGE_CHUNK):
+        n = min(_RANGE_CHUNK, start + count - chunk_start)
+        with tempfile.TemporaryDirectory(prefix="forge-io-arri-mxf-") as tmp:
+            tmp_dir = Path(tmp)
+            _run_art_cmd(
+                art_cmd,
+                [
+                    "process",
+                    *size_args,
+                    "--input",
+                    str(path),
+                    "--start",
+                    str(chunk_start),
+                    "--duration",
+                    str(n),
+                    "--target-colorspace",
+                    _ART_TARGET_COLORSPACE,
+                    "--video-codec",
+                    _ART_VIDEO_CODEC,
+                    "--render-platform",
+                    _ART_RENDER_PLATFORM,
+                    "--output",
+                    str(tmp_dir / "%07d.exr"),
+                    "--logpath",
+                    "",
+                ],
+                cwd=tmp_dir,
+            )
+            exrs = sorted(tmp_dir.glob("*.exr"))
+            if len(exrs) != n:
+                raise ImageDecodeError(
+                    path,
+                    f"art-cmd produced {len(exrs)} EXR(s) for frames "
+                    f"{chunk_start}..{chunk_start + n - 1} (expected {n})",
+                )
+            for exr in exrs:
+                pixels, bits, res, raw = _read_decoded_exr(exr)
+                meta = merge_canonical(
+                    None,
+                    resolution=res,
+                    pixel_aspect=1.0,
+                    timecode=probed.get("timecode"),
+                    framerate=probed.get("framerate"),
+                    frame_count=probed.get("frame_count"),
+                )
+                yield ReaderDecode(
+                    pixels=pixels,
+                    source_colorspace=_ART_SOURCE_COLORSPACE,
+                    bit_depth=bits,
+                    resolution=res,
+                    metadata=meta,
+                    raw_header=raw,
+                )
 
 
 def _parse_fraction(s: Any) -> float | None:
@@ -683,6 +712,26 @@ class ArriRawReader(Reader):
                 )
             return _decode_via_art_cmd(art, p, max_size=opts.get("max_size"))
         raise ArriSdkUnavailableError(_no_backend_msg())
+
+    def read_range(self, path: Path, start: int, count: int, **opts: Any) -> Iterator[ReaderDecode]:
+        """MXF: ``count`` frames from ``start`` in one ART-CMD call per 16-frame chunk.
+
+        ``.ari``/``.arx`` are one file per frame — iterate the sequence's paths
+        (``forge_io.open`` does) rather than calling this.
+        """
+        p = path.expanduser().resolve()
+        if not self._is_mxf(p):
+            raise ValueError(".ari/.arx are per-file frames; open the sequence pattern instead")
+        if not p.is_file():
+            raise FileNotFoundError(str(p))
+        if _arri_sdk_available():
+            raise NotImplementedError(
+                "ARRI SDK gate open but pybind11 sibling package is not yet implemented"
+            )
+        art = _arri_art_path()
+        if art is None:
+            raise ArriSdkUnavailableError(_no_backend_msg())
+        return _decode_range_art_cmd_mxf(art, p, start, count, opts.get("max_size"))
 
 
 # Convenience: surface the art-cmd discovery helper for tests / tooling.

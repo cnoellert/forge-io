@@ -21,7 +21,7 @@ The published package depends only on **NumPy**; **`import OpenImageIO`** and **
 PyPI redistribution is **deferred** (see project policy). Until then, pin a **git tag**:
 
 ```bash
-pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.9.0"
+pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.10.0"
 ```
 
 **Recent highlights:**
@@ -34,6 +34,7 @@ pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.9.0"
 - `v0.7.0` — Decoder binaries found **without environment setup**: ffmpeg/ffprobe/art-cmd are looked up on `PATH`, next to the running interpreter (a conda env's `bin`, which Flame/hook processes don't have on `PATH`), and — for art-cmd on macOS — the newest `/Applications/art-cmd_*/bin/art-cmd`. `FORGE_FFMPEG_PATH` / `FORGE_FFPROBE_PATH` / `FORGE_ARRI_ART_PATH` remain authoritative overrides. `*UnavailableError` messages list every location searched.
 - `v0.8.0` — Clip timecode + length for camera originals: new canonical key **`frame_count`**; ARRIRAW `timecode` filled from the clip's start frame (verified on ALEXA 35 MXF against the camera ALE and MXF header); ARRI `read_metadata` exports only the first frame's metadata (≈4 min → ≈0.3 s for an 82 s clip over NFS); `raw_header["clip_identity"]` (`clip_name`, `reel_name`, `camera_index`, `camera_serial`) for ARRI, RED and (reel only) ffmpeg containers.
 - `v0.9.0` — **`max_size`** on `read()` / `read_frame()`: reduced-resolution reads for previews and proxies (longest edge ≤ N, aspect kept, never upscaled). Reduced inside each backend where it can be — OIIO MIP level, ffmpeg `scale=…:flags=area`, ART-CMD `--output-width` — with a box-filter fit as the common final step.
+- `v0.10.0` — **`forge_io.open()`**: open a movie, raw clip, sequence or still once and serve frames by index (`src.frame(i, max_size=…)`, `src.frames(start, count)`). Movies keep one PyAV decoder alive (`forge-io[av]`): ~3 ms per forward step vs ~160 ms per `read()`. Raw clips batch `frames()` into one ART-CMD/REDline call per 16 frames (ALEXA 35 @1152: 262 → 87 ms/frame).
 
 For private forks, substitute the repo URL; SSH works the same way (`git+ssh://git@github.com/...`). Internal indices (devpi, Artifactory, GitHub Packages) are fine if your org already uses one—this package does not require a specific host.
 
@@ -44,6 +45,7 @@ For private forks, substitute the repo URL; SSH works the same way (`git+ssh://g
 - `read(path, *, working_space=None, assume_source=None, ocio_config=None, frame_index=0, max_size=None) -> Image`
 - `read_frame(pattern, frame_idx, *, working_space=None, assume_source=None, ocio_config=None, max_size=None) -> Image`
 - `read_metadata(path) -> ImageMetadata`
+- `open(path_or_pattern, *, working_space=None, assume_source=None, ocio_config=None) -> Source` (v0.10.0+; call as `forge_io.open`)
 - `resolve_pattern(pattern, frame_idx) -> str`
 
 `read()` operates on single files. `frame_index` (v0.3.1+) is the 0-based intra-clip frame for single-file raw clips that contain multiple frames internally (e.g. RED `.r3d` → forwarded to REDline `--start N --end N`); readers that don't support intra-clip selection (OIIO, ARRI single-frame `.ari/.arx`) ignore it.
@@ -60,6 +62,33 @@ For private forks, substitute the repo URL; SSH works the same way (`git+ssh://g
 | REDline | none yet — full decode, then box fit | — |
 
 The box filter has no negative lobes, so scene-linear highlights don't ring or go negative. The resize happens before any `working_space` transform; `source_colorspace` and colour rules are unchanged. With `max_size`, `Image.resolution` and `metadata["resolution"]` describe the **returned** pixels — use `read_metadata()` for the source size.
+
+**Open-once sources (v0.10.0+)** — for players and proxy builders that read many frames of the same clip. `read()` starts a fresh decode per call; `forge_io.open()` keeps one decoder per source:
+
+```python
+import forge_io
+
+with forge_io.open("/shots/ref.mov") as src:            # or "plate.%04d.exr", "plate.[1001-1100].exr", clip.mxf, clip.R3D
+    src.frame_count, src.metadata.metadata["timecode"]
+    img = src.frame(120, max_size=1152)                  # same Image as read(path, frame_index=120, max_size=1152)
+    for img in src.frames(0, 48, max_size=1152):         # lazy, in order, batched for raw
+        ...
+```
+
+| source | backend | frame(i) | frames(start, count) |
+|---|---|---|---|
+| `.mov` `.mp4` `.m4v` `.avi` `.mkv`, editorial `.mxf` | **PyAV** (`pip install "forge-io[av]"`), one decoder per source | forward step decodes one frame (~3 ms at 1080p); a jump seeks to the previous keyframe (~10–30 ms) | sequential decode |
+| — same, PyAV not installed | ffmpeg CLI | as `read()` (~160 ms) | per frame |
+| ARRIRAW `.mxf` | ART-CMD | one ART-CMD decode | one ART-CMD call per 16 frames |
+| `.r3d` | REDline | one REDline decode | one REDline call per 16 frames |
+| sequence pattern, or any `.ari`/`.arx` frame (opens its clip) | per-file reader | one file | per file |
+| single image | OIIO | `frame(0)` only | — |
+
+- Frames are **identical to `read()`** for the same index — verified pixel-exact (≤1e-6) on long-GOP H.264 with B-frames, ProRes 422/4444, full-range H.264, ARRIRAW MXF and R3D, in random and backward order. Colour rules and `max_size` are the same; `working_space` / `assume_source` / `ocio_config` are fixed at `open()`.
+- Indices are **0-based** over the clip. For sequences, index `i` is the `i`-th frame file that **exists** (gaps are skipped); `src.frame_numbers` / `src.first_frame` / `src.frame_path(i)` map back to file frame numbers.
+- `src.metadata` is the clip header (`read_metadata`) with `frame_count` set to the number of frames served. Out-of-range indices raise `IndexError`; a closed source raises `ValueError`.
+- Movies map index ↔ timestamp at the stream's frame rate (constant-frame-rate assumption, as editorial/delivery media are).
+- One source is one decoder: calls are serialised (thread-safe, not parallel). A player that wants parallel decode opens one source per worker.
 
 `Image` / `ImageMetadata` carry **`metadata`** (canonical, semver-stable keys, always present; use `None` when a field does not apply) and **`raw_header`** (best-effort OIIO/vendor passthrough; **not** semver-stable).
 
