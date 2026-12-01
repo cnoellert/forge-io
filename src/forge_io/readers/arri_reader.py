@@ -16,8 +16,9 @@ Backends (selected at call time, in order):
    ``ctypes.CDLL`` gate here only confirms the library loads; the sibling
    does the actual binding work).
 
-2. **ART-CMD subprocess** — ``FORGE_ARRI_ART_PATH`` points at the
-   ``art-cmd`` binary from ARRI Reference Tools. forge-io shells out for
+2. **ART-CMD subprocess** — the ``art-cmd`` binary from ARRI Reference
+   Tools, discovered automatically (see below) or named by
+   ``FORGE_ARRI_ART_PATH``. forge-io shells out for
    each ``read`` / ``read_metadata`` call. Decodes single-frame ``.ari``
    or HDE-compressed ``.arx`` from a sequence directory; metadata via
    ``art-cmd export``. Authoritative ARRI color science (same Image SDK
@@ -39,9 +40,10 @@ coarse ``ctypes.CDLL`` load only.
 
 ART-CMD discovery (option 2)
 ----------------------------
-Set ``FORGE_ARRI_ART_PATH`` to the absolute path of the ``art-cmd`` binary
-(e.g. ``/Applications/art-cmd_1.0.0_macos_universal/bin/art-cmd`` on macOS).
-The gate verifies the file exists and is executable. ART-CMD is a free
+``art-cmd`` is found, in order, via ``FORGE_ARRI_ART_PATH`` (authoritative
+when set — a bad value is not silently replaced), ``PATH``, next to the running
+interpreter, and on macOS the newest ``/Applications/art-cmd_*/bin/art-cmd``
+bundle. The gate verifies the file exists and is executable. ART-CMD is a free
 download from `ARRI Reference Tools`_.
 
 On macOS, Safari-downloaded ART-CMD bundles are quarantined; if the binary
@@ -81,6 +83,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from forge_io._discovery import find_binary
 from forge_io._types import ImageMetadata, merge_canonical
 from forge_io.exceptions import ArriSdkUnavailableError, ImageDecodeError
 from forge_io.readers import ffmpeg_reader as _ffmpeg_reader
@@ -113,14 +116,18 @@ _ART_SOURCE_COLORSPACE = "ACES2065-1"
 
 _FRAME_NUMBER_RE = re.compile(r"\.(\d+)\.(?:ari|arx)$", re.IGNORECASE)
 
-_NO_BACKEND_MSG = (
-    "ARRIRAW (.ari / .arx / MXF-wrapped) requires either:\n"
-    f"  (1) the ARRI Image SDK ({FORGE_ARRI_SDK_PATH_ENV} pointing at the shared\n"
-    "      library + the forge-io-arri sibling package — decode pending), or\n"
-    f"  (2) ART-CMD ({FORGE_ARRI_ART_PATH_ENV} pointing at the art-cmd binary\n"
-    "      from ARRI Reference Tools — subprocess-based decode).\n"
-    "Neither is configured in this environment."
-)
+def _no_backend_msg() -> str:
+    """Actionable error text, including every location ART-CMD discovery checked."""
+    return (
+        "ARRIRAW (.ari / .arx / MXF-wrapped) requires either:\n"
+        f"  (1) the ARRI Image SDK ({FORGE_ARRI_SDK_PATH_ENV} pointing at the shared\n"
+        "      library + the forge-io-arri sibling package — decode pending), or\n"
+        "  (2) ART-CMD from ARRI Reference Tools (subprocess-based decode): on PATH,\n"
+        "      next to the Python interpreter, in /Applications/art-cmd_*/bin on macOS,\n"
+        f"      or named by {FORGE_ARRI_ART_PATH_ENV}.\n"
+        "Neither is available in this environment. art-cmd searched:\n"
+        f"{find_binary('art-cmd', FORGE_ARRI_ART_PATH_ENV).describe()}"
+    )
 
 
 def _arri_sdk_available() -> bool:
@@ -141,14 +148,9 @@ def _arri_sdk_available() -> bool:
 
 
 def _arri_art_path() -> Path | None:
-    """Return the ART-CMD binary path when ``FORGE_ARRI_ART_PATH`` is usable."""
-    env_path = os.environ.get(FORGE_ARRI_ART_PATH_ENV)
-    if not env_path:
-        return None
-    p = Path(env_path).expanduser()
-    if not p.is_file() or not os.access(p, os.X_OK):
-        return None
-    return p
+    """ART-CMD via ``FORGE_ARRI_ART_PATH`` → PATH → interpreter dirs → newest
+    ``/Applications/art-cmd_*/bin/art-cmd`` (macOS). See ``forge_io._discovery``."""
+    return find_binary("art-cmd", FORGE_ARRI_ART_PATH_ENV).path
 
 
 def _arri_art_available() -> bool:
@@ -531,7 +533,7 @@ class ArriRawReader(Reader):
             if self._is_mxf(p):
                 return _metadata_via_art_cmd_mxf(art, p)
             return _metadata_via_art_cmd(art, p)
-        raise ArriSdkUnavailableError(_NO_BACKEND_MSG)
+        raise ArriSdkUnavailableError(_no_backend_msg())
 
     def read_pixels(self, path: Path, **opts: Any) -> ReaderDecode:
         p = path.expanduser().resolve()
@@ -546,7 +548,7 @@ class ArriRawReader(Reader):
             if self._is_mxf(p):
                 return _decode_via_art_cmd_mxf(art, p, frame_index=int(opts.get("frame_index", 0)))
             return _decode_via_art_cmd(art, p)
-        raise ArriSdkUnavailableError(_NO_BACKEND_MSG)
+        raise ArriSdkUnavailableError(_no_backend_msg())
 
 
 # Convenience: surface the art-cmd discovery helper for tests / tooling.

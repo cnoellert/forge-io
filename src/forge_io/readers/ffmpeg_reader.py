@@ -11,9 +11,11 @@ A single **ffmpeg subprocess** decodes one frame to a 16-bit RGB PNG in a temp
 dir; forge-io reads it back via OIIO and returns ``float32 (H, W, 3)``.
 **ffprobe** supplies header metadata (resolution, framerate, pixel aspect,
 timecode, frame count) without decoding pixels. forge-io does **not** bundle
-ffmpeg — both binaries are discovered on ``PATH`` (or via
-``FORGE_FFMPEG_PATH`` / ``FORGE_FFPROBE_PATH``); if neither is found,
-``FFmpegUnavailableError`` names the options.
+ffmpeg — both binaries are discovered via ``FORGE_FFMPEG_PATH`` /
+``FORGE_FFPROBE_PATH`` (authoritative when set), then ``PATH``, then next to the
+running interpreter (a conda env's ``bin``); see ``forge_io._discovery``. If
+none is found, ``FFmpegUnavailableError`` names the options and every location
+searched.
 
 Frame-accurate seeking
 ----------------------
@@ -38,13 +40,12 @@ that want to make their own decision.
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from forge_io._discovery import find_binary
 from forge_io._types import UNKNOWN_COLORSPACE, ImageMetadata, merge_canonical
 from forge_io.exceptions import FFmpegUnavailableError, ImageDecodeError
 from forge_io.readers._base import Reader, ReaderDecode
@@ -72,33 +73,29 @@ _PIX_FMT_BITS = (
     ("16", 16),
 )
 
-_NO_BACKEND_MSG = (
-    "Editorial/delivery container decode requires ffmpeg + ffprobe, which\n"
-    "forge-io does not bundle. Install ffmpeg so both binaries are on PATH\n"
-    f"(Homebrew: `brew install ffmpeg`; conda-forge: `conda install ffmpeg`),\n"
-    f"or point {FORGE_FFMPEG_PATH_ENV} / {FORGE_FFPROBE_PATH_ENV} at them.\n"
-    "Neither is available in this environment."
-)
-
-
-def _resolve_binary(env_var: str, name: str) -> Path | None:
-    """Resolve a binary from ``env_var`` (if set + executable) else ``PATH``."""
-    env_path = os.environ.get(env_var)
-    if env_path:
-        p = Path(env_path).expanduser()
-        if p.is_file() and os.access(p, os.X_OK):
-            return p
-        return None
-    found = shutil.which(name)
-    return Path(found) if found else None
+def _no_backend_msg() -> str:
+    """Actionable error text, including every location discovery checked."""
+    return (
+        "Editorial/delivery container decode requires ffmpeg + ffprobe, which\n"
+        "forge-io does not bundle. Install ffmpeg (Homebrew: `brew install ffmpeg`;\n"
+        "conda-forge: `conda install ffmpeg`) so both binaries are on PATH or next\n"
+        f"to the Python interpreter, or point {FORGE_FFMPEG_PATH_ENV} /\n"
+        f"{FORGE_FFPROBE_PATH_ENV} at them.\n"
+        "ffmpeg searched:\n"
+        f"{find_binary('ffmpeg', FORGE_FFMPEG_PATH_ENV).describe()}\n"
+        "ffprobe searched:\n"
+        f"{find_binary('ffprobe', FORGE_FFPROBE_PATH_ENV).describe()}"
+    )
 
 
 def _ffmpeg_path() -> Path | None:
-    return _resolve_binary(FORGE_FFMPEG_PATH_ENV, "ffmpeg")
+    """ffmpeg via ``FORGE_FFMPEG_PATH`` → PATH → interpreter dirs (see ``_discovery``)."""
+    return find_binary("ffmpeg", FORGE_FFMPEG_PATH_ENV).path
 
 
 def _ffprobe_path() -> Path | None:
-    return _resolve_binary(FORGE_FFPROBE_PATH_ENV, "ffprobe")
+    """ffprobe via ``FORGE_FFPROBE_PATH`` → PATH → interpreter dirs (see ``_discovery``)."""
+    return find_binary("ffprobe", FORGE_FFPROBE_PATH_ENV).path
 
 
 def _ffmpeg_available() -> bool:
@@ -439,7 +436,7 @@ class FFmpegReader(Reader):
             raise FileNotFoundError(str(p))
         ffprobe = _ffprobe_path()
         if ffprobe is None:
-            raise FFmpegUnavailableError(_NO_BACKEND_MSG)
+            raise FFmpegUnavailableError(_no_backend_msg())
         return _metadata_via_ffprobe(ffprobe, p)
 
     def read_pixels(self, path: Path, **opts: Any) -> ReaderDecode:
@@ -449,7 +446,7 @@ class FFmpegReader(Reader):
             raise FileNotFoundError(str(p))
         ffmpeg, ffprobe = _ffmpeg_path(), _ffprobe_path()
         if ffmpeg is None or ffprobe is None:
-            raise FFmpegUnavailableError(_NO_BACKEND_MSG)
+            raise FFmpegUnavailableError(_no_backend_msg())
         return _decode_via_ffmpeg(ffmpeg, ffprobe, p, frame_index)
 
 

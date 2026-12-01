@@ -97,7 +97,9 @@ def test_sdk_available_with_real_shared_library(monkeypatch: pytest.MonkeyPatch)
 # ---------- ART-CMD gate (option 2 backend) ------------------------------
 
 
-def test_art_unavailable_when_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_art_unavailable_when_env_unset(
+    monkeypatch: pytest.MonkeyPatch, no_auto_discovery: None
+) -> None:
     monkeypatch.delenv(FORGE_ARRI_ART_PATH_ENV, raising=False)
     assert _arri_art_path() is None
     assert _arri_art_available() is False
@@ -135,7 +137,7 @@ def test_art_available_when_env_points_at_executable_file(
 
 
 def test_read_ari_raises_when_both_gates_closed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_auto_discovery: None
 ) -> None:
     """No SDK + no ART-CMD → actionable error naming both env vars."""
     monkeypatch.delenv(FORGE_ARRI_SDK_PATH_ENV, raising=False)
@@ -150,7 +152,7 @@ def test_read_ari_raises_when_both_gates_closed(
 
 
 def test_read_metadata_arx_raises_when_both_gates_closed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_auto_discovery: None
 ) -> None:
     """Symmetry with read(): metadata path also names both env vars."""
     monkeypatch.delenv(FORGE_ARRI_SDK_PATH_ENV, raising=False)

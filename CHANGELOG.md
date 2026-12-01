@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## v0.7.0
+
+**Decoder binaries found without environment setup** (#8).
+
+Processes started by Flame or a hook don't inherit an activated conda env's `PATH`, so ffmpeg/ffprobe sitting in `~/miniconda3/envs/forge/bin` were invisible (`FFmpegUnavailableError`), and an installed ART-CMD bundle was ignored unless `FORGE_ARRI_ART_PATH` was exported (`ArriSdkUnavailableError`). New shared `forge_io._discovery.find_binary` searches, in order:
+
+1. the override env var (`FORGE_FFMPEG_PATH` / `FORGE_FFPROBE_PATH` / `FORGE_ARRI_ART_PATH`) — **authoritative when set**: a missing or non-executable target yields "unavailable" rather than silently picking up a different copy;
+2. `PATH`;
+3. next to the running interpreter — `Path(sys.executable).parent` and `sys.prefix/bin` (`Library/bin`, `Scripts` on Windows);
+4. art-cmd only, macOS: `/Applications/art-cmd_*/bin/art-cmd`, highest version first.
+
+- `FFmpegUnavailableError` / `ArriSdkUnavailableError` now list every location searched (and the env var state).
+- Verified with the forge env's Python under a Flame-like environment (`PATH=/usr/bin:/bin`, no `FORGE_*` vars): ffmpeg/ffprobe resolve from the env `bin`, art-cmd from `/Applications/art-cmd_1.0.0_macos_universal`, and a `.mov` decodes.
+- Behavior change only where something previously failed: callers that relied on `FFmpegUnavailableError` / `ArriSdkUnavailableError` being raised with the env var unset will now get a decode if the binary is installed in one of the new locations. REDline discovery is unchanged (`FORGE_RED_REDLINE_PATH`).
+
 ## v0.6.0
 
 **`assume_source` is now fill-unknown-only — authoritative declared colorspace wins.**
