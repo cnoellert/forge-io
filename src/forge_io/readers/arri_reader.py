@@ -84,6 +84,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_io._discovery import find_binary
+from forge_io._resize import fit_size
 from forge_io._timecode import frames_to_timecode
 from forge_io._types import ImageMetadata, clip_identity, merge_canonical
 from forge_io.exceptions import ArriSdkUnavailableError, ImageDecodeError
@@ -280,7 +281,7 @@ def _read_decoded_exr(exr_path: Path) -> tuple[Any, int, tuple[int, int], dict[s
     return arr, 16, (w, h), raw
 
 
-def _decode_via_art_cmd(art_cmd: Path, path: Path) -> ReaderDecode:
+def _decode_via_art_cmd(art_cmd: Path, path: Path, max_size: int | None = None) -> ReaderDecode:
     """Decode one frame of an ``.ari`` / ``.arx`` clip via ART-CMD subprocess."""
     requested = _parse_frame_number(path)
     clip_dir, stem_base, ext = _sequence_parts(path)
@@ -296,6 +297,8 @@ def _decode_via_art_cmd(art_cmd: Path, path: Path) -> ReaderDecode:
             art_cmd,
             [
                 "process",
+                # Cache keyed on the clip directory, not this frame's file.
+                *_size_args(art_cmd, str(clip_dir / pattern), clip_dir, max_size),
                 "--input",
                 str(clip_dir / pattern),
                 "--start",
@@ -330,7 +333,9 @@ def _decode_via_art_cmd(art_cmd: Path, path: Path) -> ReaderDecode:
     )
 
 
-def _decode_via_art_cmd_mxf(art_cmd: Path, path: Path, frame_index: int = 0) -> ReaderDecode:
+def _decode_via_art_cmd_mxf(
+    art_cmd: Path, path: Path, frame_index: int = 0, max_size: int | None = None
+) -> ReaderDecode:
     """Decode one frame of MXF-wrapped ARRIRAW via ART-CMD (single-file clip).
 
     Unlike ``.ari``/``.arx`` (one file per frame, sequence offset computed from
@@ -347,6 +352,7 @@ def _decode_via_art_cmd_mxf(art_cmd: Path, path: Path, frame_index: int = 0) -> 
             art_cmd,
             [
                 "process",
+                *_size_args(art_cmd, str(path), path, max_size),
                 "--input",
                 str(path),
                 "--start",
@@ -577,6 +583,51 @@ def _metadata_via_art_cmd_mxf(art_cmd: Path, path: Path) -> ImageMetadata:
     return meta
 
 
+_NATIVE_SIZE_CACHE: dict[tuple[str, int, int], tuple[int, int] | None] = {}
+
+
+def _native_resolution(art_cmd: Path, input_arg: str, path: Path) -> tuple[int, int] | None:
+    """Stored ARRIRAW size for a clip, cached per (input, size, mtime) of ``path``.
+
+    ``path`` is the MXF file, or the clip directory for ``.ari``/``.arx``
+    sequences (so every frame of a clip shares one entry).
+
+    ART-CMD's ``--output-width`` would upscale a clip narrower than the target,
+    so a reduced decode needs the native size first; one ``--duration 1``
+    metadata export (~0.1–0.3 s) per clip, then free.
+    """
+    try:
+        st = path.stat()
+        key = (input_arg, st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = (input_arg, -1, -1)
+    if key not in _NATIVE_SIZE_CACHE:
+        doc = _export_metadata(art_cmd, input_arg, path)
+        _NATIVE_SIZE_CACHE[key] = _canonical_from_metadata_json(doc).get("resolution")
+    return _NATIVE_SIZE_CACHE[key]
+
+
+def _size_args(art_cmd: Path, input_arg: str, path: Path, max_size: int | None) -> list[str]:
+    """``--output-width W`` / ``--output-height H`` for a ``max_size`` decode, else ``[]``.
+
+    ART-CMD derives the other edge itself, preserving aspect. Verified on
+    ALEXA 35: 4608×3164 with ``--output-width 1152`` → 1152×791, and decode
+    time roughly halves (0.37 → 0.17 s/frame) since the EXR written and read
+    back is 16× smaller.
+    """
+    if max_size is None:
+        return []
+    native = _native_resolution(art_cmd, input_arg, path)
+    if native is None:
+        return []  # unknown size: decode full, read() box-fits afterwards
+    target = fit_size(*native, max_size)
+    if target == native:
+        return []
+    if native[0] >= native[1]:
+        return ["--output-width", str(target[0])]
+    return ["--output-height", str(target[1])]
+
+
 class ArriRawReader(Reader):
     """ARRIRAW reader — ``.ari``/``.arx`` sequences and MXF-wrapped ARRIRAW.
 
@@ -624,8 +675,13 @@ class ArriRawReader(Reader):
         art = _arri_art_path()
         if art is not None:
             if self._is_mxf(p):
-                return _decode_via_art_cmd_mxf(art, p, frame_index=int(opts.get("frame_index", 0)))
-            return _decode_via_art_cmd(art, p)
+                return _decode_via_art_cmd_mxf(
+                    art,
+                    p,
+                    frame_index=int(opts.get("frame_index", 0)),
+                    max_size=opts.get("max_size"),
+                )
+            return _decode_via_art_cmd(art, p, max_size=opts.get("max_size"))
         raise ArriSdkUnavailableError(_no_backend_msg())
 
 

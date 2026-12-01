@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from forge_io._resize import fit_size, resize_buf
 from forge_io._types import UNKNOWN_COLORSPACE, ImageMetadata, merge_canonical
 from forge_io.exceptions import AmbiguousExrError, ImageDecodeError
 from forge_io.readers._base import Reader, ReaderDecode
@@ -219,11 +220,48 @@ def _read_header_metadata(path: Path) -> ImageMetadata:
     )
 
 
-def _read_exr_rgb(path: Path) -> _Decode:
+def _pick_miplevel(path: Path, subimage: int, max_size: int | None) -> int:
+    """Smallest MIP level of ``subimage`` whose longest edge is still ``>= max_size``.
+
+    Level 0 when ``max_size`` is ``None``, the file has no MIP levels, or the
+    full image already fits. Reading a smaller level skips decoding pixels that
+    the downscale would throw away (tiled/mipmapped EXR, TIFF).
+    """
+    if max_size is None:
+        return 0
+    import OpenImageIO as oiio
+
+    inp = oiio.ImageInput.open(str(path))
+    if inp is None:
+        return 0
+    best = 0
+    try:
+        level = 1
+        while inp.seek_subimage(subimage, level):
+            spec = inp.spec()
+            if max(int(spec.width), int(spec.height)) < max_size:
+                break
+            best = level
+            level += 1
+    finally:
+        inp.close()
+    return best
+
+
+def _fit_buf(buf: Any, max_size: int | None) -> Any:
+    """Box-downscale an ``ImageBuf`` to fit ``max_size`` (no-op when it fits)."""
+    spec = buf.spec()
+    target = fit_size(int(spec.width), int(spec.height), max_size)
+    if target == (int(spec.width), int(spec.height)):
+        return buf
+    return resize_buf(buf, target)
+
+
+def _read_exr_rgb(path: Path, max_size: int | None = None) -> _Decode:
     import OpenImageIO as oiio
 
     sub, chans = _select_exr_beauty_channels(path)
-    buf = oiio.ImageBuf(str(path), int(sub), 0)
+    buf = oiio.ImageBuf(str(path), int(sub), _pick_miplevel(path, int(sub), max_size))
     if buf.has_error:
         raise ImageDecodeError(path, buf.geterror() or "ImageBuf error")
     spec = buf.spec()
@@ -231,6 +269,7 @@ def _read_exr_rgb(path: Path) -> _Decode:
     ok = oiio.ImageBufAlgo.channels(outb, buf, tuple(chans), ("R", "G", "B"))
     if not ok:
         raise ImageDecodeError(path, oiio.geterror() or "ImageBufAlgo.channels failed")
+    outb = _fit_buf(outb, max_size)
     pixels = outb.get_pixels(oiio.FLOAT)
     if pixels is None:
         raise ImageDecodeError(path, "get_pixels returned None")
@@ -246,11 +285,11 @@ def _read_exr_rgb(path: Path) -> _Decode:
     return arr, bits, (w, h), src_cs, merge_canonical(None, resolution=(w, h)), raw
 
 
-def _read_flat_rgb(path: Path) -> _Decode:
+def _read_flat_rgb(path: Path, max_size: int | None = None) -> _Decode:
     """Single-subimage RGB decode for non-EXR raster formats."""
     import OpenImageIO as oiio
 
-    buf = oiio.ImageBuf(str(path), 0, 0)
+    buf = oiio.ImageBuf(str(path), 0, _pick_miplevel(path, 0, max_size))
     if buf.has_error:
         raise ImageDecodeError(path, buf.geterror() or "ImageBuf error")
     spec = buf.spec()
@@ -261,6 +300,7 @@ def _read_flat_rgb(path: Path) -> _Decode:
     ok = oiio.ImageBufAlgo.channels(outb, buf, (ch0, ch1, ch2), ("R", "G", "B"))
     if not ok:
         raise ImageDecodeError(path, oiio.geterror() or "ImageBufAlgo.channels failed")
+    outb = _fit_buf(outb, max_size)
     pixels = outb.get_pixels(oiio.FLOAT)
     arr = np.asarray(pixels, dtype=np.float32)
     if arr.ndim == 2:
@@ -283,10 +323,11 @@ class OIIOReader(Reader):
 
     def read_pixels(self, path: Path, **opts: Any) -> ReaderDecode:
         suf = path.suffix.lower()
+        max_size = opts.get("max_size")
         if suf == ".exr":
-            pixels, bits, res, src_cs, meta, raw = _read_exr_rgb(path)
+            pixels, bits, res, src_cs, meta, raw = _read_exr_rgb(path, max_size)
         else:
-            pixels, bits, res, src_cs, meta, raw = _read_flat_rgb(path)
+            pixels, bits, res, src_cs, meta, raw = _read_flat_rgb(path, max_size)
         if suf == ".dpx":
             src_cs = UNKNOWN_COLORSPACE
         return ReaderDecode(

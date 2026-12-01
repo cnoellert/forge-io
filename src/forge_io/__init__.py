@@ -9,6 +9,7 @@ import numpy as np
 from forge_io._color import apply_working_space
 from forge_io._patterns import resolve_pattern
 from forge_io._registry import get_reader
+from forge_io._resize import fit_pixels, validate_max_size
 from forge_io._types import UNKNOWN_COLORSPACE, Image, ImageMetadata
 from forge_io.exceptions import (
     AmbiguousExrError,
@@ -32,6 +33,7 @@ def read(
     assume_source: str | None = None,
     ocio_config: str | Path | None = None,
     frame_index: int = 0,
+    max_size: int | None = None,
 ) -> Image:
     """Read an image file and return float32 RGB (H, W, 3).
 
@@ -40,11 +42,24 @@ def read(
     selection (OIIO, ARRI single-frame) ignore it. For image sequences,
     use :func:`read_frame` (which resolves a pattern + index to a path)
     instead.
+
+    ``max_size`` (v0.9.0+) caps the longest edge of the returned image,
+    keeping the aspect ratio and never upscaling. Each backend reduces as
+    cheaply as it can (OIIO MIP level, ffmpeg ``scale``, ART-CMD
+    ``--output-width``); any remainder is a box-filter downscale. With
+    ``max_size``, ``Image.resolution`` and ``metadata["resolution"]`` describe
+    the returned pixels — use :func:`read_metadata` for the source size.
+    Colour handling is unchanged (the resize happens before ``working_space``).
     """
+    max_size = validate_max_size(max_size)
     p = Path(path).expanduser().resolve()
     reader = get_reader(p)
-    dec = reader.read_pixels(p, frame_index=frame_index)
-    pixels = np.ascontiguousarray(dec.pixels, dtype=np.float32)
+    dec = reader.read_pixels(p, frame_index=frame_index, max_size=max_size)
+    pixels = fit_pixels(np.ascontiguousarray(dec.pixels, dtype=np.float32), max_size)
+    resolution = (int(pixels.shape[1]), int(pixels.shape[0]))
+    metadata = dict(dec.metadata)
+    if max_size is not None:
+        metadata["resolution"] = resolution
     colorspace = dec.source_colorspace
     if working_space is not None:
         pixels, colorspace = apply_working_space(
@@ -59,8 +74,8 @@ def read(
         colorspace=colorspace,
         source_colorspace=dec.source_colorspace,
         bit_depth=dec.bit_depth,
-        resolution=dec.resolution,
-        metadata=dict(dec.metadata),
+        resolution=resolution,
+        metadata=metadata,
         raw_header=dict(dec.raw_header),
     )
 
@@ -72,6 +87,7 @@ def read_frame(
     working_space: str | None = None,
     assume_source: str | None = None,
     ocio_config: str | Path | None = None,
+    max_size: int | None = None,
 ) -> Image:
     """Resolve ``pattern`` with ``frame_idx`` and ``read`` the result."""
     return read(
@@ -79,6 +95,7 @@ def read_frame(
         working_space=working_space,
         assume_source=assume_source,
         ocio_config=ocio_config,
+        max_size=max_size,
     )
 
 

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v0.9.0
+
+**Reduced-resolution reads: `max_size` on `read()` / `read_frame()`** (#7).
+
+- `max_size=N` caps the longest edge at `N`: aspect kept (short edge rounded, min 1), never upscaled, `None` (default) is unchanged full resolution. Validated: positive `int` only (`0`/negative → `ValueError`; `bool`/`float`/`str` → `TypeError`).
+- Backends reduce in their own decode where they can:
+  - **OIIO**: reads the smallest MIP level whose longest edge is still ≥ `max_size` (tiled/mipmapped EXR, TIFF), then box-resizes the remainder on the `ImageBuf`.
+  - **ffmpeg**: `scale=W:H:flags=area` appended to the frame-select filter, so the decode and PNG round-trip happen at the target size. 1080p H.264 → 1152: 0.15 → 0.11 s.
+  - **ART-CMD**: `--output-width` (landscape) / `--output-height` (portrait). ART-CMD would upscale a smaller clip, so the clip's native size is looked up once via a `--duration 1` metadata export and cached per (input, size, mtime). ALEXA 35 4608×3164 MXF → 1152×791: 0.32 → 0.20 s per frame; 24 frames 3.07 → 1.96 s.
+  - **REDline**: no reduced decode yet (its `--res` decimation needs the native size up front); full decode then box fit.
+- New `forge_io._resize` (`fit_size`, `fit_pixels`): a shared area-average **box** fit run by `read()` after every decode, so the contract holds for every reader. Box has no negative lobes — no ringing or negative values around scene-linear highlights — and takes ~10 ms for 4608×3164 → 1152×791 (OIIO's default filter: ~240 ms).
+- With `max_size`, `Image.resolution` and `metadata["resolution"]` describe the returned pixels; `read_metadata()` still reports the source size. Colour rules unchanged (resize happens before any `working_space` transform).
+- `Image.resolution` is now always taken from the returned pixel array (identical to before for full-resolution reads).
+
 ## v0.8.0
 
 **Clip timecode, frame count and clip identity for camera originals** (#6).

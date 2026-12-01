@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_io._discovery import find_binary
+from forge_io._resize import fit_size
 from forge_io._types import UNKNOWN_COLORSPACE, ImageMetadata, clip_identity, merge_canonical
 from forge_io.exceptions import FFmpegUnavailableError, ImageDecodeError
 from forge_io.readers._base import Reader, ReaderDecode
@@ -271,10 +272,23 @@ def _canonical_and_raw(
     return canonical, resolution, bit_depth, raw
 
 
-def _decode_frame(ffmpeg: Path, path: Path, frame_index: int, out_png: Path) -> None:
-    """Decode-from-head to ``out_png`` the first frame with ``n >= frame_index``."""
+def _decode_frame(
+    ffmpeg: Path,
+    path: Path,
+    frame_index: int,
+    out_png: Path,
+    size: tuple[int, int] | None = None,
+) -> None:
+    """Decode-from-head to ``out_png`` the first frame with ``n >= frame_index``.
+
+    ``size`` (w, h) adds an area-averaging ``scale`` to the filter chain, so the
+    downscale happens inside the decode and the PNG round-trip is small.
+    """
     if frame_index < 0:
         raise ValueError(f"frame_index must be >= 0, got {frame_index}")
+    vf = f"select=gte(n\\,{frame_index})"
+    if size is not None:
+        vf += f",scale={size[0]}:{size[1]}:flags=area"
     _run(
         [
             str(ffmpeg),
@@ -283,7 +297,7 @@ def _decode_frame(ffmpeg: Path, path: Path, frame_index: int, out_png: Path) -> 
             "-i",
             str(path),
             "-vf",
-            f"select=gte(n\\,{frame_index})",
+            vf,
             "-frames:v",
             "1",
             "-fps_mode",
@@ -319,13 +333,18 @@ def _read_decoded_png(png_path: Path) -> tuple[Any, tuple[int, int]]:
     return arr, (w, h)
 
 
-def _decode_via_ffmpeg(ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int) -> ReaderDecode:
+def _decode_via_ffmpeg(
+    ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int, max_size: int | None = None
+) -> ReaderDecode:
     """Decode one frame of a container to ``float32`` RGB, with ffprobe metadata."""
     doc = _probe(ffprobe, path)
-    canonical, _res_probe, bit_depth, raw = _canonical_and_raw(doc, path)
+    canonical, res_probe, bit_depth, raw = _canonical_and_raw(doc, path)
+    target = fit_size(*res_probe, max_size)
     with tempfile.TemporaryDirectory(prefix="forge-io-ffmpeg-") as tmp:
         out_png = Path(tmp) / "frame.png"
-        _decode_frame(ffmpeg, path, frame_index, out_png)
+        _decode_frame(
+            ffmpeg, path, frame_index, out_png, size=None if target == res_probe else target
+        )
         if not out_png.is_file():
             raise ImageDecodeError(path, "ffmpeg produced no output frame")
         pixels, resolution = _read_decoded_png(out_png)
@@ -461,7 +480,7 @@ class FFmpegReader(Reader):
         ffmpeg, ffprobe = _ffmpeg_path(), _ffprobe_path()
         if ffmpeg is None or ffprobe is None:
             raise FFmpegUnavailableError(_no_backend_msg())
-        return _decode_via_ffmpeg(ffmpeg, ffprobe, p, frame_index)
+        return _decode_via_ffmpeg(ffmpeg, ffprobe, p, frame_index, opts.get("max_size"))
 
 
 __all__ = [

@@ -188,7 +188,7 @@ def test_art_backend_invoked_when_sdk_closed_and_art_open(
 
     called: dict[str, object] = {}
 
-    def fake_decode(art: Path, path: Path) -> object:
+    def fake_decode(art: Path, path: Path, max_size: object = None) -> object:
         called["art"] = art
         called["path"] = path
         raise RuntimeError("decode-stub-reached")
@@ -380,7 +380,9 @@ def test_mxf_frame_index_forwarded_to_singlefile_decoder(
 
     seen: dict[str, object] = {}
 
-    def fake_decode_mxf(art: Path, path: Path, frame_index: int = 0) -> object:
+    def fake_decode_mxf(
+        art: Path, path: Path, frame_index: int = 0, max_size: object = None
+    ) -> object:
         seen["art"] = art
         seen["frame_index"] = frame_index
         raise RuntimeError("mxf-decode-stub")

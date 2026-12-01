@@ -130,7 +130,9 @@ def test_frame_index_forwarded_to_decoder(
 
     seen: dict[str, object] = {}
 
-    def fake_decode(ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int) -> object:
+    def fake_decode(
+        ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int, max_size: object = None
+    ) -> object:
         seen["frame_index"] = frame_index
         raise RuntimeError("decode-stub")
 

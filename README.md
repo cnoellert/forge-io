@@ -21,7 +21,7 @@ The published package depends only on **NumPy**; **`import OpenImageIO`** and **
 PyPI redistribution is **deferred** (see project policy). Until then, pin a **git tag**:
 
 ```bash
-pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.8.0"
+pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.9.0"
 ```
 
 **Recent highlights:**
@@ -33,6 +33,7 @@ pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.8.0"
 - `v0.6.0` — `assume_source` is **fill-unknown-only**: an authoritative declared `source_colorspace` (raw, embedded) wins over a caller hint; `assume_source` only fills when the file declares `unknown`. Consumers can pass a host colorspace uniformly without corrupting raw decodes.
 - `v0.7.0` — Decoder binaries found **without environment setup**: ffmpeg/ffprobe/art-cmd are looked up on `PATH`, next to the running interpreter (a conda env's `bin`, which Flame/hook processes don't have on `PATH`), and — for art-cmd on macOS — the newest `/Applications/art-cmd_*/bin/art-cmd`. `FORGE_FFMPEG_PATH` / `FORGE_FFPROBE_PATH` / `FORGE_ARRI_ART_PATH` remain authoritative overrides. `*UnavailableError` messages list every location searched.
 - `v0.8.0` — Clip timecode + length for camera originals: new canonical key **`frame_count`**; ARRIRAW `timecode` filled from the clip's start frame (verified on ALEXA 35 MXF against the camera ALE and MXF header); ARRI `read_metadata` exports only the first frame's metadata (≈4 min → ≈0.3 s for an 82 s clip over NFS); `raw_header["clip_identity"]` (`clip_name`, `reel_name`, `camera_index`, `camera_serial`) for ARRI, RED and (reel only) ffmpeg containers.
+- `v0.9.0` — **`max_size`** on `read()` / `read_frame()`: reduced-resolution reads for previews and proxies (longest edge ≤ N, aspect kept, never upscaled). Reduced inside each backend where it can be — OIIO MIP level, ffmpeg `scale=…:flags=area`, ART-CMD `--output-width` — with a box-filter fit as the common final step.
 
 For private forks, substitute the repo URL; SSH works the same way (`git+ssh://git@github.com/...`). Internal indices (devpi, Artifactory, GitHub Packages) are fine if your org already uses one—this package does not require a specific host.
 
@@ -40,14 +41,25 @@ For private forks, substitute the repo URL; SSH works the same way (`git+ssh://g
 
 ## Public API
 
-- `read(path, *, working_space=None, assume_source=None, ocio_config=None, frame_index=0) -> Image`
-- `read_frame(pattern, frame_idx, *, working_space=None, assume_source=None, ocio_config=None) -> Image`
+- `read(path, *, working_space=None, assume_source=None, ocio_config=None, frame_index=0, max_size=None) -> Image`
+- `read_frame(pattern, frame_idx, *, working_space=None, assume_source=None, ocio_config=None, max_size=None) -> Image`
 - `read_metadata(path) -> ImageMetadata`
 - `resolve_pattern(pattern, frame_idx) -> str`
 
 `read()` operates on single files. `frame_index` (v0.3.1+) is the 0-based intra-clip frame for single-file raw clips that contain multiple frames internally (e.g. RED `.r3d` → forwarded to REDline `--start N --end N`); readers that don't support intra-clip selection (OIIO, ARRI single-frame `.ari/.arx`) ignore it.
 
 `read_frame()` is for image sequences — it resolves `pattern + frame_idx` to a path via `resolve_pattern` and calls `read()`. Use it for EXR/DPX/PNG sequences and for **ARRI `.ari/.arx`** (which are one-file-per-frame on disk despite being raw — the filename carries the frame number).
+
+`max_size` (v0.9.0+) caps the **longest edge** of the returned image for previews and proxy builds: aspect ratio is kept (short edge rounded, min 1), and an image that already fits is returned untouched — never upscaled. Each backend reduces as cheaply as it can, then a shared **box-filter** (area-average) fit guarantees the size for every reader:
+
+| backend | reduction | measured, 1152 px target |
+|---|---|---|
+| OIIO (EXR/DPX/TIFF…) | smallest **MIP level** still ≥ target, else box resize (~10 ms at 4608×3164) | MIP-mapped EXR: only the 1152×791 level is read |
+| ffmpeg | `scale=W:H:flags=area` inside the decode, so the PNG round-trip is small | 1080p H.264: 0.15 → 0.11 s |
+| ART-CMD (ARRIRAW) | `--output-width` / `--output-height`; the clip's native size comes from a cached one-frame metadata export, so a small clip is never upscaled | ALEXA 35 4608×3164 MXF: 0.32 → 0.20 s, 1152×791 |
+| REDline | none yet — full decode, then box fit | — |
+
+The box filter has no negative lobes, so scene-linear highlights don't ring or go negative. The resize happens before any `working_space` transform; `source_colorspace` and colour rules are unchanged. With `max_size`, `Image.resolution` and `metadata["resolution"]` describe the **returned** pixels — use `read_metadata()` for the source size.
 
 `Image` / `ImageMetadata` carry **`metadata`** (canonical, semver-stable keys, always present; use `None` when a field does not apply) and **`raw_header`** (best-effort OIIO/vendor passthrough; **not** semver-stable).
 
