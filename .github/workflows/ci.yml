@@ -15,6 +15,15 @@ jobs:
       # OpenImageIO and OpenColorIO come from the ASWF image, built together.
       # Installing their PyPI wheels on top (the [dev] extra) breaks the OCIO
       # binding with an ABI clash, so CI installs only what the image lacks.
+      - name: Diagnose image Python (temporary)
+        continue-on-error: true
+        run: |
+          which -a python3 python3.11 python || true
+          echo "PYTHONPATH=$PYTHONPATH"; echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          python3 -c "import sys; print(sys.executable); print(sys.path)"
+          find / -xdev \( -name 'OpenImageIO*.so' -o -name 'PyOpenColorIO*.so' \) 2>/dev/null | head -20
+          find / -xdev -name 'libOpenColorIO*.so*' 2>/dev/null | head -10
+          python3 -m pip list 2>/dev/null | grep -i -E "numpy|openimageio|opencolorio" || true
       - name: Install Python tooling
         run: |
           python3 -m pip install --upgrade pip
