@@ -17,7 +17,7 @@ from forge_io._types import ImageMetadata, merge_canonical
 from forge_io.readers import arri_reader, ffmpeg_reader, red_reader
 from forge_io.readers._base import Reader, ReaderDecode
 
-oiio = pytest.importorskip("OpenImageIO")
+oiio = pytest.importorskip("OpenImageIO", exc_type=ImportError)
 
 OCIO_CONFIG = Path(__file__).resolve().parent / "fixtures" / "ocio" / "minimal.ocio"
 
@@ -94,7 +94,7 @@ def test_sequence_source_indexes_existing_frames(tmp_path: Path) -> None:
 
 
 def test_sequence_source_max_size_and_working_space(tmp_path: Path) -> None:
-    pytest.importorskip("PyOpenColorIO")
+    pytest.importorskip("PyOpenColorIO", exc_type=ImportError)
     d = _make_sequence(tmp_path, [1, 2])
     kw: dict[str, Any] = {
         "working_space": "sRGB - Display",
@@ -282,7 +282,7 @@ def _long_gop_h264(ffmpeg: Path, out: Path, frames: int = 72) -> Path:
 
 
 def test_pyav_source_matches_read_in_any_order(tmp_path: Path) -> None:
-    pytest.importorskip("av")
+    pytest.importorskip("av", exc_type=ImportError)
     clip = _long_gop_h264(_ffmpeg_or_skip(), tmp_path / "longgop.mov")
     rng = random.Random(5)
     with forge_io.open(clip) as src:
@@ -298,7 +298,7 @@ def test_pyav_source_matches_read_in_any_order(tmp_path: Path) -> None:
 
 
 def test_pyav_source_steps_without_seeking(tmp_path: Path) -> None:
-    pytest.importorskip("av")
+    pytest.importorskip("av", exc_type=ImportError)
     clip = _long_gop_h264(_ffmpeg_or_skip(), tmp_path / "longgop.mov")
     with forge_io.open(clip) as src:
         src.frame(10)
@@ -316,7 +316,7 @@ def test_pyav_source_steps_without_seeking(tmp_path: Path) -> None:
 
 
 def test_pyav_source_max_size(tmp_path: Path) -> None:
-    pytest.importorskip("av")
+    pytest.importorskip("av", exc_type=ImportError)
     clip = _long_gop_h264(_ffmpeg_or_skip(), tmp_path / "longgop.mov")
     with forge_io.open(clip) as src:
         img = src.frame(12, max_size=48)

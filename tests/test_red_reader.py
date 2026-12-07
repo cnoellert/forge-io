@@ -21,7 +21,6 @@ from forge_io.readers.red_reader import (
     _red_sdk_available,
 )
 
-
 # Private fixture location for live REDline end-to-end tests. Gitignored.
 # Drop or symlink a real .R3D clip under tests/fixtures/private/red/*.R3D and
 # the e2e tests will run. Otherwise they skip cleanly.

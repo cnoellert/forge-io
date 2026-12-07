@@ -13,7 +13,7 @@ from forge_io import read, read_frame
 from forge_io._resize import fit_pixels, fit_size, validate_max_size
 from forge_io.readers import arri_reader, ffmpeg_reader, oiio_reader
 
-oiio = pytest.importorskip("OpenImageIO")
+oiio = pytest.importorskip("OpenImageIO", exc_type=ImportError)
 
 
 # ---------- size math -----------------------------------------------------

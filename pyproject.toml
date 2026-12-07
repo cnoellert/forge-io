@@ -22,7 +22,7 @@ av = [
 ]
 dev = [
     "av>=17",
-    "pytest>=8.0",
+    "pytest>=8.2",
     "ruff>=0.4",
     "OpenImageIO>=2.5.0",
     "opencolorio>=2.3.0",

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("OpenImageIO")
+pytest.importorskip("OpenImageIO", exc_type=ImportError)
 
 from forge_io import read
 

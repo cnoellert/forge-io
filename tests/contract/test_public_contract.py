@@ -12,7 +12,7 @@ import pytest
 from forge_io._types import CANONICAL_METADATA_KEYS, UNKNOWN_COLORSPACE, empty_canonical_metadata
 from forge_io.exceptions import AmbiguousExrError, UnknownColorspaceTransformError
 
-pytest.importorskip("OpenImageIO")
+pytest.importorskip("OpenImageIO", exc_type=ImportError)
 
 from forge_io import read, read_metadata  # noqa: E402
 

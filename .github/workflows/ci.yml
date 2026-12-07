@@ -12,10 +12,21 @@ jobs:
       image: aswf/ci-vfxall:2024-clang16
     steps:
       - uses: actions/checkout@v4
+      # OpenImageIO and OpenColorIO come from the ASWF image, built together.
+      # Installing their PyPI wheels on top (the [dev] extra) breaks the OCIO
+      # binding with an ABI clash, so CI installs only what the image lacks.
       - name: Install Python tooling
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install -e ".[dev]"
+          python3 -m pip install -e . "pytest>=8.2" "ruff>=0.4" "av>=17"
+      - name: Show the imaging stack
+        run: |
+          python3 -c "import sys, numpy; print(sys.version); print('numpy', numpy.__version__)"
+          python3 -c "import OpenImageIO as o; print('OpenImageIO', o.__version__)"
+          python3 -c "import PyOpenColorIO as c; print('OpenColorIO', c.__version__)"
+          python3 -c "import av; print('av', av.__version__)"
+      - name: Lint
+        run: python3 -m ruff check .
       - name: Generate fixtures
         run: python3 tests/fixtures/generate_fixtures.py
       - name: Tests
