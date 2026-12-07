@@ -5,38 +5,35 @@ on:
     branches: [main, master]
   pull_request:
 
+# CI runs on a plain runner with the PyPI wheels from the [dev] extra
+# (OpenImageIO, opencolorio, av, numpy), which are built to work together.
+# The ASWF ci-vfxall image used before had no OpenImageIO Python binding, and
+# its /usr/local/lib OpenColorIO (2.3, on LD_LIBRARY_PATH) broke the PyPI
+# opencolorio wheel, so it gave no VFX-matched stack anyway. The local `forge`
+# conda env is where the studio's OIIO/OCIO versions are exercised.
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    container:
-      image: aswf/ci-vfxall:2024-clang16
     steps:
       - uses: actions/checkout@v4
-      # OpenImageIO and OpenColorIO come from the ASWF image, built together.
-      # Installing their PyPI wheels on top (the [dev] extra) breaks the OCIO
-      # binding with an ABI clash, so CI installs only what the image lacks.
-      - name: Diagnose image Python (temporary)
-        continue-on-error: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
         run: |
-          which -a python3 python3.11 python || true
-          echo "PYTHONPATH=$PYTHONPATH"; echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
-          python3 -c "import sys; print(sys.executable); print(sys.path)"
-          find / -xdev \( -name 'OpenImageIO*.so' -o -name 'PyOpenColorIO*.so' \) 2>/dev/null | head -20
-          find / -xdev -name 'libOpenColorIO*.so*' 2>/dev/null | head -10
-          python3 -m pip list 2>/dev/null | grep -i -E "numpy|openimageio|opencolorio" || true
-      - name: Install Python tooling
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -e . "pytest>=8.2" "ruff>=0.4" "av>=17"
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
       - name: Show the imaging stack
         run: |
-          python3 -c "import sys, numpy; print(sys.version); print('numpy', numpy.__version__)"
-          python3 -c "import OpenImageIO as o; print('OpenImageIO', o.__version__)"
-          python3 -c "import PyOpenColorIO as c; print('OpenColorIO', c.__version__)"
-          python3 -c "import av; print('av', av.__version__)"
+          python -c "import sys, numpy; print(sys.version); print('numpy', numpy.__version__)"
+          python -c "import OpenImageIO as o; print('OpenImageIO', o.__version__)"
+          python -c "import PyOpenColorIO as c; print('OpenColorIO', c.__version__)"
+          python -c "import av; print('av', av.__version__)"
+          ffmpeg -version | head -1 || echo "no ffmpeg on the runner"
       - name: Lint
-        run: python3 -m ruff check .
+        run: python -m ruff check .
       - name: Generate fixtures
-        run: python3 tests/fixtures/generate_fixtures.py
+        run: python tests/fixtures/generate_fixtures.py
       - name: Tests
-        run: python3 -m pytest
+        run: python -m pytest
