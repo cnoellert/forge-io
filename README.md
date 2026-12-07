@@ -14,14 +14,14 @@ pip install -e ".[dev]"
 
 If `OpenImageIO` / `opencolorio` are already satisfied in `forge`, `pip` still installs the `dev` extras (`pytest`, `ruff`, etc.) and links this package in editable mode.
 
-The published package depends only on **NumPy**; **`import OpenImageIO`** and **`import PyOpenColorIO`** must work in your environment (Conda, ASWF CI, etc.). **`pip install forge-io` does not install OIIO or OCIO**—you will get `ImportError` on first read if they are missing.
+The published package depends only on **NumPy**; **`import OpenImageIO`** and **`import PyOpenColorIO`** must work in your environment (the `forge` Conda env, a venv with the `[dev]` PyPI wheels, etc.). **`pip install forge-io` does not install OIIO or OCIO**—you will get `ImportError` on first read if they are missing.
 
 ### Versioned installs (downstream deps)
 
-PyPI redistribution is **deferred** (see project policy). Until then, pin a **git tag**:
+forge-io is not on a package index; pin a **git tag** (add `[av]` for `forge_io.open()` movie decode). Each release also attaches a wheel to its GitHub release for offline machines. How releases are cut: [RELEASING.md](RELEASING.md).
 
 ```bash
-pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.10.0"
+pip install "forge-io[av] @ git+https://github.com/cnoellert/forge-io.git@v0.10.0"
 ```
 
 **Recent highlights:**
@@ -38,7 +38,7 @@ pip install "forge-io @ git+https://github.com/cnoellert/forge-io.git@v0.10.0"
 
 For private forks, substitute the repo URL; SSH works the same way (`git+ssh://git@github.com/...`). Internal indices (devpi, Artifactory, GitHub Packages) are fine if your org already uses one—this package does not require a specific host.
 
-**Other setups:** a plain `venv` plus `pip install -e ".[dev]"` is fine if wheels exist for your Python version. **CI** uses a pinned ASWF Docker image (see `.github/workflows/ci.yml`), not Conda.
+**Other setups:** a plain `venv` plus `pip install -e ".[dev]"` is fine if wheels exist for your Python version. **CI** uses a plain runner with the `[dev]` PyPI wheels (see `.github/workflows/ci.yml`), not Conda.
 
 ## Public API
 
@@ -188,11 +188,11 @@ The known-codec check wins first, so an ARRI clip delivered as ProRes routes to 
 
 **Sony X-OCN:** forge-io has **no** X-OCN decode path — decode requires [Sony Partner Program](https://pro.sony) SDK access (NDA-gated) or a facility-licensed partner path (e.g. nablet AMA). An X-OCN `.mxf` carries Sony (not ARRI) identity and no ffmpeg-decodable stream, so essence classification routes it to **neither** reader and `get_reader` raises **`UnsupportedFileError`** (the policy is preserved, now essence-based rather than a blanket `.mxf` exclusion). Transcode X-OCN to EXR/DPX upstream with **Sony RAW Viewer's RAW Exporter** (or similar), then read those with OIIO. The public type **`SonyUnsupportedError`** documents this policy for downstream code that may raise it when a future optional path is absent.
 
-**CinemaDNG (`.dng`):** forge-io routes `.dng` through **`OIIOReader`** → OpenImageIO → **LibRaw** (or the Adobe DNG SDK path) when the build includes a raw/DNG input plugin. ASWF **`ci-vfxall`** images used in CI ship that stack. **LibRaw version bumps can change decoded pixels** for real camera Bayer DNGs; pin versions in production and consider **[`rawtoaces`](https://github.com/AcademySoftwareFoundation/rawtoaces)** for ACES pipelines. The committed test fixture **`solid_rgb.dng`** is intentionally a **small TIFF float RGB bitstream** under a `.dng` suffix (≤ 1 KiB) so CI stays deterministic; it does **not** exercise LibRaw demosaic variance — add a separate golden when a tiny Bayer sample is available.
+**CinemaDNG (`.dng`):** forge-io routes `.dng` through **`OIIOReader`** → OpenImageIO → **LibRaw** (or the Adobe DNG SDK path) when the build includes a raw/DNG input plugin. **LibRaw version bumps can change decoded pixels** for real camera Bayer DNGs; pin versions in production and consider **[`rawtoaces`](https://github.com/AcademySoftwareFoundation/rawtoaces)** for ACES pipelines. The committed test fixture **`solid_rgb.dng`** is intentionally a **small TIFF float RGB bitstream** under a `.dng` suffix (≤ 1 KiB) so CI stays deterministic; it does **not** exercise LibRaw demosaic variance — add a separate golden when a tiny Bayer sample is available.
 
 ### §8 CI
 
-GitHub Actions uses a **pinned** [ASWF `ci-vfxall`](https://github.com/AcademySoftwareFoundation/aswf-docker) image so OIIO + OCIO match VFX expectations. Bump the tag deliberately when upgrading.
+GitHub Actions runs on a plain Ubuntu runner (Python 3.11) with the PyPI wheels from the `[dev]` extra (OpenImageIO, opencolorio, av, numpy) plus apt's ffmpeg, then `ruff check` and the full suite. The vendor-raw live tests (ARRI, RED) skip there; they need private fixtures and vendor binaries and run locally. The studio's own OIIO/OCIO versions are exercised in the `forge` conda env. Green CI on the release commit is required before tagging (see [RELEASING.md](RELEASING.md)).
 
 ## Tests
 
