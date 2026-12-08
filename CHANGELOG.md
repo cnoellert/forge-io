@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+## v0.10.0
+
+**Open-once sources for scrubbing and proxy builds: `forge_io.open()`** (#5).
+
+`read()` is one decode per call — a new ffmpeg process plus PNG round-trip per movie frame (~0.16 s), a new ART-CMD export per raw frame. `forge_io.open(path_or_pattern)` returns a `Source` that keeps the decoder alive and serves frames by 0-based index: `src.metadata`, `src.frame_count`, `src.frame(i, *, max_size=None)`, `src.frames(start=0, count=None, *, max_size=None)` (lazy iterator), `src.close()`, context manager.
+
+- **Movies** (`.mov/.mp4/.m4v/.avi/.mkv`, editorial `.mxf`): one **PyAV** decoder per source (new optional extra `forge-io[av]`, `av>=17`). Forward steps within 2 s decode through; other jumps seek to the previous keyframe (backing off if a seek lands past the target). Measured at 1080p: **2.6–4.3 ms per forward step**, 8–28 ms random access, vs 140–190 ms per `read()`. PyAV's YUV→RGB (rgb48) matches the ffmpeg CLI path to ~1e-11 on untagged/BT.709/full-range H.264 and 10/12-bit ProRes, so frames equal `read()` frames. Without PyAV, movies fall back to per-frame `read()` decoding.
+- **Raw clips** (ARRIRAW `.mxf`, `.r3d`): `frame(i)` is one vendor decode; `frames()` decodes in **one ART-CMD / REDline call per 16 frames** (new `Reader.read_range`, chunked to bound temp EXRs). ALEXA 35 at `max_size=1152`: 262 → 87 ms/frame; full-res ≈157 ms/frame. V-RAPTOR R3D full-res: 6 frames 5.95 → 1.80 s.
+- **Sequences**: a printf (`plate.%04d.exr`) or Flame (`plate.[1001-1100].exr`) pattern, indexed over the frame files that exist, in frame-number order (`frame_numbers`, `first_frame`, `frame_path(i)`). Opening any `.ari`/`.arx` frame opens its whole clip as a sequence.
+- **Stills**: a one-frame source.
+- Same pixels, colour and `max_size` as `read()` (shared `_assemble.assemble_image`); `working_space` / `assume_source` / `ocio_config` set at `open()`. `src.metadata.metadata["frame_count"]` is the number of frames served.
+- `open` is exported as `forge_io.open` but deliberately **not** in `__all__`, so `from forge_io import *` can't shadow the builtin.
+
+## v0.9.0
+
+**Reduced-resolution reads: `max_size` on `read()` / `read_frame()`** (#7).
+
+- `max_size=N` caps the longest edge at `N`: aspect kept (short edge rounded, min 1), never upscaled, `None` (default) is unchanged full resolution. Validated: positive `int` only (`0`/negative → `ValueError`; `bool`/`float`/`str` → `TypeError`).
+- Backends reduce in their own decode where they can:
+  - **OIIO**: reads the smallest MIP level whose longest edge is still ≥ `max_size` (tiled/mipmapped EXR, TIFF), then box-resizes the remainder on the `ImageBuf`.
+  - **ffmpeg**: `scale=W:H:flags=area` appended to the frame-select filter, so the decode and PNG round-trip happen at the target size. 1080p H.264 → 1152: 0.15 → 0.11 s.
+  - **ART-CMD**: `--output-width` (landscape) / `--output-height` (portrait). ART-CMD would upscale a smaller clip, so the clip's native size is looked up once via a `--duration 1` metadata export and cached per (input, size, mtime). ALEXA 35 4608×3164 MXF → 1152×791: 0.32 → 0.20 s per frame; 24 frames 3.07 → 1.96 s.
+  - **REDline**: no reduced decode yet (its `--res` decimation needs the native size up front); full decode then box fit.
+- New `forge_io._resize` (`fit_size`, `fit_pixels`): a shared area-average **box** fit run by `read()` after every decode, so the contract holds for every reader. Box has no negative lobes — no ringing or negative values around scene-linear highlights — and takes ~10 ms for 4608×3164 → 1152×791 (OIIO's default filter: ~240 ms).
+- With `max_size`, `Image.resolution` and `metadata["resolution"]` describe the returned pixels; `read_metadata()` still reports the source size. Colour rules unchanged (resize happens before any `working_space` transform).
+- `Image.resolution` is now always taken from the returned pixel array (identical to before for full-resolution reads).
+
+## v0.8.0
+
+**Clip timecode, frame count and clip identity for camera originals** (#6).
+
+Checked against ALEXA 35 ARRIRAW-in-MXF from the GV90 job: `B_0007C015_260705_124713_a1F4M` (start `09:06:03:23`, 1965 frames — camera ALE, MXF header and editorial's XML agree) and `B_0008C002_260705_150506_a1F4M` (`09:13:15:00`, 2607 frames). Both now report exactly that; v0.7.0 returned `timecode=None`.
+
+- **New canonical key `frame_count`** (additive, always present): ffmpeg containers and MXF from ffprobe (`nb_frames`, else duration × rate); RED from REDline `Total Frames`; `.ari`/`.arx` from the count of sibling frame files; `None` for OIIO single files.
+- **ARRIRAW `timecode`**: start timecode from ART-CMD `Clip Info.clipStartFrameNumber` at the `Project Rate` timebase (nearest integer base, `dropframe` honoured), MXF header `timecode` (ffprobe) as fallback. ALEXA 35's per-frame `frameBasedMetadata` timecode is ignored — it runs 984 frames (41 s) ahead of the clip start on these clips. New `forge_io._timecode.frames_to_timecode` (SMPTE drop-frame for 29.97/59.94).
+- **ARRI `read_metadata` is ~800× faster on MXF over NFS**: ART-CMD's `export` now runs with `--start 0 --duration 1`. A full export walked every frame (3 min 55 s and 2.7 MB of per-frame JSON for the 82 s clip); now ≈0.3 s. Consequence: `raw_header["art_cmd_export"]` holds the clip-level sets plus **only the first frame's** dynamic metadata, and its `Clip Info.clipDuration` is `1` — use canonical `frame_count`.
+- **ARRI `read()`** metadata now carries `timecode` / `framerate` / `frame_count` / `pixel_aspect` for MXF (one extra ffprobe, ~20 ms) and `frame_count` for `.ari`/`.arx`.
+- **`raw_header["clip_identity"]`** = `{clip_name, reel_name, camera_index, camera_serial}` (all keys present, `None` when unknown) — ARRI from `Slate Info` + `Camera Device` (ALE `Name` / `Reel_name` / `Camera_index` / `Camera_sn` equivalents); RED from `Clip Name` (REDline alternates between the camera clip name and the first segment's filename, so a `_NNN.R3D` suffix is stripped), `CamReelID` (else `Reel`), `Camera`, `Camera PIN`; ffmpeg containers: `reel_name` tag only. ARRI MXF also gets `raw_header["mxf_timecode"]` (the header TC, for cross-checking).
+
+## v0.7.0
+
+**Decoder binaries found without environment setup** (#8).
+
+Processes started by Flame or a hook don't inherit an activated conda env's `PATH`, so ffmpeg/ffprobe sitting in `~/miniconda3/envs/forge/bin` were invisible (`FFmpegUnavailableError`), and an installed ART-CMD bundle was ignored unless `FORGE_ARRI_ART_PATH` was exported (`ArriSdkUnavailableError`). New shared `forge_io._discovery.find_binary` searches, in order:
+
+1. the override env var (`FORGE_FFMPEG_PATH` / `FORGE_FFPROBE_PATH` / `FORGE_ARRI_ART_PATH`) — **authoritative when set**: a missing or non-executable target yields "unavailable" rather than silently picking up a different copy;
+2. `PATH`;
+3. next to the running interpreter — `Path(sys.executable).parent` and `sys.prefix/bin` (`Library/bin`, `Scripts` on Windows);
+4. art-cmd only, macOS: `/Applications/art-cmd_*/bin/art-cmd`, highest version first.
+
+- `FFmpegUnavailableError` / `ArriSdkUnavailableError` now list every location searched (and the env var state).
+- Verified with the forge env's Python under a Flame-like environment (`PATH=/usr/bin:/bin`, no `FORGE_*` vars): ffmpeg/ffprobe resolve from the env `bin`, art-cmd from `/Applications/art-cmd_1.0.0_macos_universal`, and a `.mov` decodes.
+- Behavior change only where something previously failed: callers that relied on `FFmpegUnavailableError` / `ArriSdkUnavailableError` being raised with the env var unset will now get a decode if the binary is installed in one of the new locations. REDline discovery is unchanged (`FORGE_RED_REDLINE_PATH`).
+
 ## v0.6.0
 
 **`assume_source` is now fill-unknown-only — authoritative declared colorspace wins.**

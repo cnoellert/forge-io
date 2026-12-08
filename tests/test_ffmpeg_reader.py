@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from forge_io import read, read_metadata
+from forge_io import _discovery, read, read_metadata
 from forge_io._registry import get_reader
 from forge_io.exceptions import FFmpegUnavailableError
 from forge_io.readers import ffmpeg_reader
@@ -80,14 +80,15 @@ def test_env_override_resolves_executable(
 
 def test_falls_back_to_path_when_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(FORGE_FFMPEG_PATH_ENV, raising=False)
-    monkeypatch.setattr(ffmpeg_reader.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(_discovery.shutil, "which", lambda name: "/usr/bin/" + name)
     assert _ffmpeg_path() == Path("/usr/bin/ffmpeg")
 
 
-def test_unavailable_when_not_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unavailable_when_not_on_path(
+    monkeypatch: pytest.MonkeyPatch, no_auto_discovery: None
+) -> None:
     monkeypatch.delenv(FORGE_FFMPEG_PATH_ENV, raising=False)
     monkeypatch.delenv(FORGE_FFPROBE_PATH_ENV, raising=False)
-    monkeypatch.setattr(ffmpeg_reader.shutil, "which", lambda name: None)
     assert _ffmpeg_path() is None
     assert _ffprobe_path() is None
     assert _ffmpeg_available() is False
@@ -129,7 +130,9 @@ def test_frame_index_forwarded_to_decoder(
 
     seen: dict[str, object] = {}
 
-    def fake_decode(ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int) -> object:
+    def fake_decode(
+        ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int, max_size: object = None
+    ) -> object:
         seen["frame_index"] = frame_index
         raise RuntimeError("decode-stub")
 

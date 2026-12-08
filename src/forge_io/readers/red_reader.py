@@ -56,13 +56,14 @@ only and parses its ``Key:\\tValue`` text — no EXR written.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from forge_io._types import ImageMetadata, merge_canonical
+from forge_io._types import ImageMetadata, clip_identity, merge_canonical
 from forge_io.exceptions import ImageDecodeError, RedSdkUnavailableError
 from forge_io.readers._base import Reader, ReaderDecode
 
@@ -247,6 +248,9 @@ def _canonical_from_exr_attribs(
     )
 
 
+_RANGE_CHUNK = 16  # frames per REDline call in a range decode (bounds temp EXRs)
+
+
 def _decode_via_redline(
     redline: Path, path: Path, frame_index: int = 0
 ) -> ReaderDecode:
@@ -260,48 +264,64 @@ def _decode_via_redline(
     """
     if frame_index < 0:
         raise ValueError(f"frame_index must be >= 0, got {frame_index}")
-    with tempfile.TemporaryDirectory(prefix="forge-io-red-") as tmp:
-        tmp_dir = Path(tmp)
-        _run_redline(
-            redline,
-            [
-                "--useMeta",
-                "--i",
-                str(path),
-                "--start",
-                str(frame_index),
-                "--end",
-                str(frame_index),
-                "--format",
-                _REDLINE_FORMAT_EXR,
-                "--res",
-                _REDLINE_RES_FULL,
-                "--colorSpace",
-                _REDLINE_COLORSPACE_CODE,
-                "--gammaCurve",
-                _REDLINE_GAMMA_CODE,
-                "--o",
-                "frame",
-                "--outDir",
-                str(tmp_dir),
-                "--pad",
-                "6",
-            ],
-            cwd=tmp_dir,
-        )
-        exrs = sorted(tmp_dir.glob("frame.*.exr"))
-        if not exrs:
-            raise ImageDecodeError(path, "REDline produced no EXR output")
-        pixels, bits, res, raw = _read_decoded_exr(exrs[0])
-    canonical = _canonical_from_exr_attribs(raw, res)
-    return ReaderDecode(
-        pixels=pixels,
-        source_colorspace=_REDLINE_SOURCE_COLORSPACE,
-        bit_depth=bits,
-        resolution=res,
-        metadata=canonical,
-        raw_header=raw,
-    )
+    return next(_decode_range_redline(redline, path, frame_index, 1))
+
+
+def _decode_range_redline(
+    redline: Path, path: Path, start: int, count: int
+) -> Iterator[ReaderDecode]:
+    """Decode ``count`` frames from ``start``, ``_RANGE_CHUNK`` per REDline call, in order."""
+    if start < 0:
+        raise ValueError(f"start must be >= 0, got {start}")
+    for chunk_start in range(start, start + max(count, 0), _RANGE_CHUNK):
+        chunk_end = min(chunk_start + _RANGE_CHUNK, start + count) - 1
+        with tempfile.TemporaryDirectory(prefix="forge-io-red-") as tmp:
+            tmp_dir = Path(tmp)
+            _run_redline(
+                redline,
+                [
+                    "--useMeta",
+                    "--i",
+                    str(path),
+                    "--start",
+                    str(chunk_start),
+                    "--end",
+                    str(chunk_end),
+                    "--format",
+                    _REDLINE_FORMAT_EXR,
+                    "--res",
+                    _REDLINE_RES_FULL,
+                    "--colorSpace",
+                    _REDLINE_COLORSPACE_CODE,
+                    "--gammaCurve",
+                    _REDLINE_GAMMA_CODE,
+                    "--o",
+                    "frame",
+                    "--outDir",
+                    str(tmp_dir),
+                    "--pad",
+                    "6",
+                ],
+                cwd=tmp_dir,
+            )
+            exrs = sorted(tmp_dir.glob("frame.*.exr"))
+            expected = chunk_end - chunk_start + 1
+            if len(exrs) != expected:
+                raise ImageDecodeError(
+                    path,
+                    f"REDline produced {len(exrs)} EXR(s) for frames "
+                    f"{chunk_start}..{chunk_end} (expected {expected})",
+                )
+            for exr in exrs:
+                pixels, bits, res, raw = _read_decoded_exr(exr)
+                yield ReaderDecode(
+                    pixels=pixels,
+                    source_colorspace=_REDLINE_SOURCE_COLORSPACE,
+                    bit_depth=bits,
+                    resolution=res,
+                    metadata=_canonical_from_exr_attribs(raw, res),
+                    raw_header=raw,
+                )
 
 
 def _parse_redline_keyvalue(text: str) -> dict[str, str]:
@@ -353,6 +373,7 @@ def _canonical_from_redline_fields(
     # Canonical timecode is the absolute / TOD TC; Edge TC remains accessible
     # through raw_header.
     timecode = fields.get("Abs TC") or None
+    frame_count = _int("Total Frames")
 
     canonical = merge_canonical(
         None,
@@ -360,8 +381,32 @@ def _canonical_from_redline_fields(
         pixel_aspect=pixel_aspect,
         timecode=timecode,
         framerate=framerate,
+        frame_count=frame_count,
     )
     return canonical, resolution
+
+
+_R3D_SEGMENT_SUFFIX_RE = re.compile(r"(?:_\d{3})?\.r3d$", re.IGNORECASE)
+
+
+def _clip_identity_from_redline_fields(fields: dict[str, str]) -> dict[str, Any]:
+    """``raw_header["clip_identity"]`` from REDline ``--printMeta 1`` fields.
+
+    ``clip_name`` is the camera clip name (like ARRI's ``clipName``). REDline
+    reports ``Clip Name`` either as that (``A005_C001_0819CM``) or as the first
+    segment's filename (``A005_C001_0819CM_001.R3D``) from run to run, so a
+    ``_NNN.R3D`` / ``.R3D`` suffix is stripped. ``reel_name`` is ``CamReelID``
+    (camera letter + reel, e.g. ``A051``), else ``Reel``; ``camera_index`` is
+    ``Camera``; ``camera_serial`` is ``Camera PIN``. Every REDline field stays
+    in ``raw_header["redline_meta"]``.
+    """
+    clip = _R3D_SEGMENT_SUFFIX_RE.sub("", fields.get("Clip Name") or "")
+    return clip_identity(
+        clip_name=clip,
+        reel_name=fields.get("CamReelID") or fields.get("Reel"),
+        camera_index=fields.get("Camera"),
+        camera_serial=fields.get("Camera PIN"),
+    )
 
 
 def _metadata_via_redline(redline: Path, path: Path) -> ImageMetadata:
@@ -380,7 +425,10 @@ def _metadata_via_redline(redline: Path, path: Path) -> ImageMetadata:
         bit_depth=16,
         resolution=resolution,
         metadata=canonical,
-        raw_header={"redline_meta": fields},
+        raw_header={
+            "redline_meta": fields,
+            "clip_identity": _clip_identity_from_redline_fields(fields),
+        },
     )
 
 
@@ -418,6 +466,20 @@ class RedRawReader(Reader):
         if redline is not None:
             return _decode_via_redline(redline, p, frame_index=frame_index)
         raise RedSdkUnavailableError(_NO_BACKEND_MSG)
+
+    def read_range(self, path: Path, start: int, count: int, **opts: Any) -> Iterator[ReaderDecode]:
+        """``count`` frames from ``start`` in one REDline call per 16-frame chunk."""
+        p = path.expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(str(p))
+        if _red_sdk_available():
+            raise NotImplementedError(
+                "RED SDK gate open but pybind11 sibling package is not yet implemented"
+            )
+        redline = _red_redline_path()
+        if redline is None:
+            raise RedSdkUnavailableError(_NO_BACKEND_MSG)
+        return _decode_range_redline(redline, p, start, count)
 
 
 __all__ = [

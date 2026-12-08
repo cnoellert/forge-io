@@ -97,7 +97,9 @@ def test_sdk_available_with_real_shared_library(monkeypatch: pytest.MonkeyPatch)
 # ---------- ART-CMD gate (option 2 backend) ------------------------------
 
 
-def test_art_unavailable_when_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_art_unavailable_when_env_unset(
+    monkeypatch: pytest.MonkeyPatch, no_auto_discovery: None
+) -> None:
     monkeypatch.delenv(FORGE_ARRI_ART_PATH_ENV, raising=False)
     assert _arri_art_path() is None
     assert _arri_art_available() is False
@@ -135,7 +137,7 @@ def test_art_available_when_env_points_at_executable_file(
 
 
 def test_read_ari_raises_when_both_gates_closed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_auto_discovery: None
 ) -> None:
     """No SDK + no ART-CMD → actionable error naming both env vars."""
     monkeypatch.delenv(FORGE_ARRI_SDK_PATH_ENV, raising=False)
@@ -150,7 +152,7 @@ def test_read_ari_raises_when_both_gates_closed(
 
 
 def test_read_metadata_arx_raises_when_both_gates_closed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_auto_discovery: None
 ) -> None:
     """Symmetry with read(): metadata path also names both env vars."""
     monkeypatch.delenv(FORGE_ARRI_SDK_PATH_ENV, raising=False)
@@ -186,7 +188,7 @@ def test_art_backend_invoked_when_sdk_closed_and_art_open(
 
     called: dict[str, object] = {}
 
-    def fake_decode(art: Path, path: Path) -> object:
+    def fake_decode(art: Path, path: Path, max_size: object = None) -> object:
         called["art"] = art
         called["path"] = path
         raise RuntimeError("decode-stub-reached")
@@ -378,7 +380,9 @@ def test_mxf_frame_index_forwarded_to_singlefile_decoder(
 
     seen: dict[str, object] = {}
 
-    def fake_decode_mxf(art: Path, path: Path, frame_index: int = 0) -> object:
+    def fake_decode_mxf(
+        art: Path, path: Path, frame_index: int = 0, max_size: object = None
+    ) -> object:
         seen["art"] = art
         seen["frame_index"] = frame_index
         raise RuntimeError("mxf-decode-stub")
@@ -449,6 +453,9 @@ def test_live_arriraw_mxf_decodes_one_frame_to_aces_ap0_linear(
     assert img.source_colorspace == "ACES2065-1"
     assert img.bit_depth == 16
     assert np.all(np.isfinite(img.pixels))
+    # read() carries the container's clip facts too (ffprobe, no extra ART-CMD call).
+    assert img.metadata["timecode"] is not None
+    assert img.metadata["frame_count"] and img.metadata["frame_count"] > 10
 
 
 def test_live_arriraw_mxf_metadata_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -460,5 +467,21 @@ def test_live_arriraw_mxf_metadata_only(monkeypatch: pytest.MonkeyPatch) -> None
     assert "art_cmd_export" in meta.raw_header
     assert meta.resolution is not None
     assert meta.metadata["framerate"] and meta.metadata["framerate"] > 0
+    assert meta.metadata["timecode"] is not None
+    assert meta.metadata["frame_count"] and meta.metadata["frame_count"] > 0
+    assert meta.metadata["timecode"] == meta.raw_header["mxf_timecode"]
+    ident = meta.raw_header["clip_identity"]
+    assert ident["clip_name"] == clip.resolve().stem
+    if clip.resolve().name == "B_0007C015_260705_124713_a1F4M.mxf":
+        # Known facts: camera ALE, MXF header and editorial XML agree.
+        assert meta.metadata["timecode"] == "09:06:03:23"
+        assert meta.metadata["frame_count"] == 1965
+        assert meta.resolution == (4608, 3164)
+        assert ident == {
+            "clip_name": "B_0007C015_260705_124713_a1F4M",
+            "reel_name": "B_0007_1F4M",
+            "camera_index": "B_",
+            "camera_serial": "66262",
+        }
 
 

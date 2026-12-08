@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "forge-io"
-version = "0.6.0"
+version = "0.10.0"
 description = "Shared read-only imaging for Forge: OIIO pixels, optional OCIO, stable contracts."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,8 +15,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Streaming movie decode for forge_io.open(): one in-process decoder per source.
+# Verified against av 17.0.0 (YUV->RGB matches the ffmpeg CLI path).
+av = [
+    "av>=17",
+]
 dev = [
-    "pytest>=8.0",
+    "av>=17",
+    "pytest>=8.2",
     "ruff>=0.4",
     "OpenImageIO>=2.5.0",
     "opencolorio>=2.3.0",

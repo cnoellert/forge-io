@@ -16,8 +16,9 @@ Backends (selected at call time, in order):
    ``ctypes.CDLL`` gate here only confirms the library loads; the sibling
    does the actual binding work).
 
-2. **ART-CMD subprocess** — ``FORGE_ARRI_ART_PATH`` points at the
-   ``art-cmd`` binary from ARRI Reference Tools. forge-io shells out for
+2. **ART-CMD subprocess** — the ``art-cmd`` binary from ARRI Reference
+   Tools, discovered automatically (see below) or named by
+   ``FORGE_ARRI_ART_PATH``. forge-io shells out for
    each ``read`` / ``read_metadata`` call. Decodes single-frame ``.ari``
    or HDE-compressed ``.arx`` from a sequence directory; metadata via
    ``art-cmd export``. Authoritative ARRI color science (same Image SDK
@@ -39,9 +40,10 @@ coarse ``ctypes.CDLL`` load only.
 
 ART-CMD discovery (option 2)
 ----------------------------
-Set ``FORGE_ARRI_ART_PATH`` to the absolute path of the ``art-cmd`` binary
-(e.g. ``/Applications/art-cmd_1.0.0_macos_universal/bin/art-cmd`` on macOS).
-The gate verifies the file exists and is executable. ART-CMD is a free
+``art-cmd`` is found, in order, via ``FORGE_ARRI_ART_PATH`` (authoritative
+when set — a bad value is not silently replaced), ``PATH``, next to the running
+interpreter, and on macOS the newest ``/Applications/art-cmd_*/bin/art-cmd``
+bundle. The gate verifies the file exists and is executable. ART-CMD is a free
 download from `ARRI Reference Tools`_.
 
 On macOS, Safari-downloaded ART-CMD bundles are quarantined; if the binary
@@ -77,11 +79,14 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from forge_io._types import ImageMetadata, merge_canonical
+from forge_io._discovery import find_binary
+from forge_io._resize import fit_size
+from forge_io._timecode import frames_to_timecode
+from forge_io._types import ImageMetadata, clip_identity, merge_canonical
 from forge_io.exceptions import ArriSdkUnavailableError, ImageDecodeError
 from forge_io.readers import ffmpeg_reader as _ffmpeg_reader
 from forge_io.readers._base import Reader, ReaderDecode
@@ -113,14 +118,18 @@ _ART_SOURCE_COLORSPACE = "ACES2065-1"
 
 _FRAME_NUMBER_RE = re.compile(r"\.(\d+)\.(?:ari|arx)$", re.IGNORECASE)
 
-_NO_BACKEND_MSG = (
-    "ARRIRAW (.ari / .arx / MXF-wrapped) requires either:\n"
-    f"  (1) the ARRI Image SDK ({FORGE_ARRI_SDK_PATH_ENV} pointing at the shared\n"
-    "      library + the forge-io-arri sibling package — decode pending), or\n"
-    f"  (2) ART-CMD ({FORGE_ARRI_ART_PATH_ENV} pointing at the art-cmd binary\n"
-    "      from ARRI Reference Tools — subprocess-based decode).\n"
-    "Neither is configured in this environment."
-)
+def _no_backend_msg() -> str:
+    """Actionable error text, including every location ART-CMD discovery checked."""
+    return (
+        "ARRIRAW (.ari / .arx / MXF-wrapped) requires either:\n"
+        f"  (1) the ARRI Image SDK ({FORGE_ARRI_SDK_PATH_ENV} pointing at the shared\n"
+        "      library + the forge-io-arri sibling package — decode pending), or\n"
+        "  (2) ART-CMD from ARRI Reference Tools (subprocess-based decode): on PATH,\n"
+        "      next to the Python interpreter, in /Applications/art-cmd_*/bin on macOS,\n"
+        f"      or named by {FORGE_ARRI_ART_PATH_ENV}.\n"
+        "Neither is available in this environment. art-cmd searched:\n"
+        f"{find_binary('art-cmd', FORGE_ARRI_ART_PATH_ENV).describe()}"
+    )
 
 
 def _arri_sdk_available() -> bool:
@@ -141,14 +150,9 @@ def _arri_sdk_available() -> bool:
 
 
 def _arri_art_path() -> Path | None:
-    """Return the ART-CMD binary path when ``FORGE_ARRI_ART_PATH`` is usable."""
-    env_path = os.environ.get(FORGE_ARRI_ART_PATH_ENV)
-    if not env_path:
-        return None
-    p = Path(env_path).expanduser()
-    if not p.is_file() or not os.access(p, os.X_OK):
-        return None
-    return p
+    """ART-CMD via ``FORGE_ARRI_ART_PATH`` → PATH → interpreter dirs → newest
+    ``/Applications/art-cmd_*/bin/art-cmd`` (macOS). See ``forge_io._discovery``."""
+    return find_binary("art-cmd", FORGE_ARRI_ART_PATH_ENV).path
 
 
 def _arri_art_available() -> bool:
@@ -163,8 +167,8 @@ def _parse_frame_number(path: Path) -> int:
     return int(m.group(1))
 
 
-def _clip_min_frame(clip_dir: Path, stem_base: str, ext: str) -> int:
-    """Lowest frame number among ``stem_base.NNNNNNN.ext`` siblings in ``clip_dir``."""
+def _clip_frames(clip_dir: Path, stem_base: str, ext: str) -> list[int]:
+    """Frame numbers of ``stem_base.NNNNNNN.ext`` siblings in ``clip_dir`` (sorted)."""
     pattern = re.compile(rf"^{re.escape(stem_base)}\.(\d+){re.escape(ext)}$", re.IGNORECASE)
     frames: list[int] = []
     try:
@@ -176,7 +180,44 @@ def _clip_min_frame(clip_dir: Path, stem_base: str, ext: str) -> int:
         raise ImageDecodeError(clip_dir, f"cannot list clip directory: {e}") from e
     if not frames:
         raise ImageDecodeError(clip_dir, f"no {ext} frames matching {stem_base!r} in directory")
-    return min(frames)
+    return sorted(frames)
+
+
+def _clip_min_frame(clip_dir: Path, stem_base: str, ext: str) -> int:
+    """Lowest frame number among ``stem_base.NNNNNNN.ext`` siblings in ``clip_dir``."""
+    return _clip_frames(clip_dir, stem_base, ext)[0]
+
+
+def _sequence_parts(path: Path) -> tuple[Path, str, str]:
+    """``(clip_dir, stem_base, ext)`` for an ``.ari``/``.arx`` frame path."""
+    m = _FRAME_NUMBER_RE.search(path.name)
+    if m is None:
+        raise ImageDecodeError(path, "no trailing frame number in .ari/.arx filename")
+    return path.parent, path.name[: m.start()], path.suffix.lower()
+
+
+def _mxf_probe_canonical(path: Path) -> dict[str, Any]:
+    """Container-level facts for MXF-wrapped ARRIRAW from ffprobe (~20 ms, no decode).
+
+    The MXF header carries the material package start timecode and the essence
+    duration; ART-CMD's metadata export can only report the clip duration by
+    reading every frame (minutes over NFS). Lenient: returns ``{}`` when ffprobe
+    is unavailable or the probe fails, so callers fall back to ART-CMD fields.
+    """
+    ffprobe = _ffmpeg_reader._ffprobe_path()
+    if ffprobe is None:
+        return {}
+    try:
+        doc = _ffmpeg_reader._probe(ffprobe, path)
+        vstream = _ffmpeg_reader._video_stream(doc, path)
+    except ImageDecodeError:
+        return {}
+    framerate = _ffmpeg_reader._parse_ratio(vstream.get("r_frame_rate"))
+    return {
+        "timecode": _ffmpeg_reader._timecode(vstream, doc),
+        "framerate": framerate,
+        "frame_count": _ffmpeg_reader._frame_count(vstream, framerate, doc),
+    }
 
 
 def _printf_pattern_for(path: Path, width: int = 7) -> str:
@@ -240,13 +281,12 @@ def _read_decoded_exr(exr_path: Path) -> tuple[Any, int, tuple[int, int], dict[s
     return arr, 16, (w, h), raw
 
 
-def _decode_via_art_cmd(art_cmd: Path, path: Path) -> ReaderDecode:
+def _decode_via_art_cmd(art_cmd: Path, path: Path, max_size: int | None = None) -> ReaderDecode:
     """Decode one frame of an ``.ari`` / ``.arx`` clip via ART-CMD subprocess."""
     requested = _parse_frame_number(path)
-    clip_dir = path.parent
-    ext = path.suffix.lower()
-    stem_base = path.name[: _FRAME_NUMBER_RE.search(path.name).start()]  # type: ignore[union-attr]
-    clip_min = _clip_min_frame(clip_dir, stem_base, ext)
+    clip_dir, stem_base, ext = _sequence_parts(path)
+    clip_frames = _clip_frames(clip_dir, stem_base, ext)
+    clip_min = clip_frames[0]
     offset = requested - clip_min
     if offset < 0:
         raise ImageDecodeError(path, f"requested frame {requested} precedes clip start {clip_min}")
@@ -257,6 +297,8 @@ def _decode_via_art_cmd(art_cmd: Path, path: Path) -> ReaderDecode:
             art_cmd,
             [
                 "process",
+                # Cache keyed on the clip directory, not this frame's file.
+                *_size_args(art_cmd, str(clip_dir / pattern), clip_dir, max_size),
                 "--input",
                 str(clip_dir / pattern),
                 "--start",
@@ -280,7 +322,7 @@ def _decode_via_art_cmd(art_cmd: Path, path: Path) -> ReaderDecode:
         if not exrs:
             raise ImageDecodeError(path, "art-cmd produced no EXR output")
         pixels, bits, res, raw = _read_decoded_exr(exrs[0])
-    meta = merge_canonical(None, resolution=res)
+    meta = merge_canonical(None, resolution=res, frame_count=len(clip_frames))
     return ReaderDecode(
         pixels=pixels,
         source_colorspace=_ART_SOURCE_COLORSPACE,
@@ -291,7 +333,15 @@ def _decode_via_art_cmd(art_cmd: Path, path: Path) -> ReaderDecode:
     )
 
 
-def _decode_via_art_cmd_mxf(art_cmd: Path, path: Path, frame_index: int = 0) -> ReaderDecode:
+# Frames per ART-CMD call in a range decode: amortises the ~0.25 s process
+# start-up (1 frame 0.37 s, 24 frames 3.07 s on ALEXA 35) while bounding the
+# temp EXRs on disk (~87 MB each at full 4608x3164 half-float).
+_RANGE_CHUNK = 16
+
+
+def _decode_via_art_cmd_mxf(
+    art_cmd: Path, path: Path, frame_index: int = 0, max_size: int | None = None
+) -> ReaderDecode:
     """Decode one frame of MXF-wrapped ARRIRAW via ART-CMD (single-file clip).
 
     Unlike ``.ari``/``.arx`` (one file per frame, sequence offset computed from
@@ -302,44 +352,76 @@ def _decode_via_art_cmd_mxf(art_cmd: Path, path: Path, frame_index: int = 0) -> 
     """
     if frame_index < 0:
         raise ValueError(f"frame_index must be >= 0, got {frame_index}")
-    with tempfile.TemporaryDirectory(prefix="forge-io-arri-mxf-") as tmp:
-        tmp_dir = Path(tmp)
-        _run_art_cmd(
-            art_cmd,
-            [
-                "process",
-                "--input",
-                str(path),
-                "--start",
-                str(frame_index),
-                "--duration",
-                "1",
-                "--target-colorspace",
-                _ART_TARGET_COLORSPACE,
-                "--video-codec",
-                _ART_VIDEO_CODEC,
-                "--render-platform",
-                _ART_RENDER_PLATFORM,
-                "--output",
-                str(tmp_dir / "%07d.exr"),
-                "--logpath",
-                "",
-            ],
-            cwd=tmp_dir,
-        )
-        exrs = sorted(tmp_dir.glob("*.exr"))
-        if not exrs:
-            raise ImageDecodeError(path, "art-cmd produced no EXR output")
-        pixels, bits, res, raw = _read_decoded_exr(exrs[0])
-    meta = merge_canonical(None, resolution=res)
-    return ReaderDecode(
-        pixels=pixels,
-        source_colorspace=_ART_SOURCE_COLORSPACE,
-        bit_depth=bits,
-        resolution=res,
-        metadata=meta,
-        raw_header=raw,
-    )
+    return next(_decode_range_art_cmd_mxf(art_cmd, path, frame_index, 1, max_size))
+
+
+def _decode_range_art_cmd_mxf(
+    art_cmd: Path, path: Path, start: int, count: int, max_size: int | None = None
+) -> Iterator[ReaderDecode]:
+    """Decode ``count`` consecutive MXF frames from ``start``, ``_RANGE_CHUNK`` per ART-CMD call.
+
+    Yields one ``ReaderDecode`` per frame, in order. Each chunk's EXRs live in
+    their own temp dir, removed once the chunk has been read back.
+    """
+    if start < 0:
+        raise ValueError(f"start must be >= 0, got {start}")
+    if count < 1:
+        return
+    probed = _mxf_probe_canonical(path)
+    size_args = _size_args(art_cmd, str(path), path, max_size)
+    for chunk_start in range(start, start + count, _RANGE_CHUNK):
+        n = min(_RANGE_CHUNK, start + count - chunk_start)
+        with tempfile.TemporaryDirectory(prefix="forge-io-arri-mxf-") as tmp:
+            tmp_dir = Path(tmp)
+            _run_art_cmd(
+                art_cmd,
+                [
+                    "process",
+                    *size_args,
+                    "--input",
+                    str(path),
+                    "--start",
+                    str(chunk_start),
+                    "--duration",
+                    str(n),
+                    "--target-colorspace",
+                    _ART_TARGET_COLORSPACE,
+                    "--video-codec",
+                    _ART_VIDEO_CODEC,
+                    "--render-platform",
+                    _ART_RENDER_PLATFORM,
+                    "--output",
+                    str(tmp_dir / "%07d.exr"),
+                    "--logpath",
+                    "",
+                ],
+                cwd=tmp_dir,
+            )
+            exrs = sorted(tmp_dir.glob("*.exr"))
+            if len(exrs) != n:
+                raise ImageDecodeError(
+                    path,
+                    f"art-cmd produced {len(exrs)} EXR(s) for frames "
+                    f"{chunk_start}..{chunk_start + n - 1} (expected {n})",
+                )
+            for exr in exrs:
+                pixels, bits, res, raw = _read_decoded_exr(exr)
+                meta = merge_canonical(
+                    None,
+                    resolution=res,
+                    pixel_aspect=1.0,
+                    timecode=probed.get("timecode"),
+                    framerate=probed.get("framerate"),
+                    frame_count=probed.get("frame_count"),
+                )
+                yield ReaderDecode(
+                    pixels=pixels,
+                    source_colorspace=_ART_SOURCE_COLORSPACE,
+                    bit_depth=bits,
+                    resolution=res,
+                    metadata=meta,
+                    raw_header=raw,
+                )
 
 
 def _parse_fraction(s: Any) -> float | None:
@@ -378,18 +460,23 @@ def _canonical_from_metadata_json(doc: dict[str, Any]) -> dict[str, Any]:
     """Extract canonical metadata from ART-CMD's structured export.
 
     ART-CMD groups clip metadata into named sets under
-    ``clipBasedMetadataSets`` (e.g. ``Image Size``, ``Project Rate``) and
-    ``descriptiveMetadataSets`` (e.g. ``Lens Device``). Each entry has
-    ``{metadataSetName, metadataSetPayload, metadataSetSchemaUri}``. We
-    index those and pull resolution / framerate / pixel aspect explicitly.
+    ``clipBasedMetadataSets`` (e.g. ``Image Size``, ``Project Rate``,
+    ``Clip Info``) and ``descriptiveMetadataSets`` (e.g. ``Slate Info``,
+    ``Camera Device``). Each entry has ``{metadataSetName, metadataSetPayload,
+    metadataSetSchemaUri}``.
 
-    Timecode is not reliably stored in single-frame ``.ari``/``.arx``
-    clips — it typically comes from sidecar audio MXF. We leave it
-    ``None`` rather than guess. Callers wanting timecode can dig into
-    ``raw_header["art_cmd_export"]`` directly.
+    **Timecode** is the clip's start timecode, built from
+    ``Clip Info.clipStartFrameNumber`` at the ``Project Rate`` timebase (its
+    nearest integer, with ``dropframe``). Verified on ALEXA 35 MXF against the
+    MXF header timecode and the camera ALE. The per-frame ``timecode`` under
+    ``frameBasedMetadata`` is deliberately **not** used: on ALEXA 35 it runs
+    ahead of the clip start (a different TC track).
+
+    **frame_count** is not taken from ``Clip Info.clipDuration``: forge-io
+    exports with ``--duration 1`` for speed, which truncates that field.
+    Callers fill it from ffprobe (MXF) or the sequence directory (``.ari``/``.arx``).
     """
     clip = _index_named_sets(doc.get("clipBasedMetadataSets") or [])
-    desc = _index_named_sets(doc.get("descriptiveMetadataSets") or [])
 
     resolution: tuple[int, int] | None = None
     stored = (clip.get("Image Size") or {}).get("storedSize")
@@ -398,7 +485,13 @@ def _canonical_from_metadata_json(doc: dict[str, Any]) -> dict[str, Any]:
         if isinstance(w, int) and isinstance(h, int):
             resolution = (w, h)
 
-    framerate = _parse_fraction((clip.get("Project Rate") or {}).get("timebase"))
+    rate = clip.get("Project Rate") or {}
+    framerate = _parse_fraction(rate.get("timebase"))
+
+    timecode: str | None = None
+    start = (clip.get("Clip Info") or {}).get("clipStartFrameNumber")
+    if isinstance(start, int) and start >= 0 and framerate:
+        timecode = frames_to_timecode(start, framerate, drop_frame=bool(rate.get("dropframe")))
 
     # Pixel aspect of the *stored* image is always 1.0 for ARRIRAW (square
     # photosites). The lens squeeze factor is metadata for downstream desqueeze
@@ -409,15 +502,37 @@ def _canonical_from_metadata_json(doc: dict[str, Any]) -> dict[str, Any]:
         None,
         resolution=resolution,
         framerate=framerate,
-        timecode=None,
+        timecode=timecode,
         pixel_aspect=pixel_aspect,
     )
 
 
-def _metadata_via_art_cmd(art_cmd: Path, path: Path) -> ImageMetadata:
-    """Export ART-CMD metadata for a single frame without decoding pixels."""
-    pattern = _printf_pattern_for(path)
-    clip_dir = path.parent
+def _clip_identity_from_metadata_json(doc: dict[str, Any]) -> dict[str, Any]:
+    """``raw_header["clip_identity"]`` from ART-CMD's ``Slate Info`` + ``Camera Device`` sets.
+
+    ALEXA 35 example: ``clip_name="B_0007C015_260705_124713_a1F4M"``,
+    ``reel_name="B_0007_1F4M"``, ``camera_index="B_"``, ``camera_serial="66262"``
+    (matching the camera ALE's Name / Reel_name / Camera_index columns).
+    """
+    desc = _index_named_sets(doc.get("descriptiveMetadataSets") or [])
+    slate = desc.get("Slate Info") or {}
+    camera = desc.get("Camera Device") or {}
+    return clip_identity(
+        clip_name=slate.get("clipName"),
+        reel_name=slate.get("reelName"),
+        camera_index=slate.get("cameraIndex"),
+        camera_serial=camera.get("cameraSerialNumber"),
+    )
+
+
+def _export_metadata(art_cmd: Path, input_arg: str, err_path: Path) -> dict[str, Any]:
+    """``art-cmd export`` of clip-level metadata, reading only the first frame.
+
+    ``--start 0 --duration 1`` keeps the export to the clip-based and
+    descriptive sets plus one frame's dynamic metadata. Without it ART-CMD
+    walks every frame (an 82 s ALEXA 35 clip took ~4 min over NFS and wrote
+    2.7 MB of per-frame JSON); with it, well under a second.
+    """
     with tempfile.TemporaryDirectory(prefix="forge-io-arri-meta-") as tmp:
         tmp_dir = Path(tmp)
         meta_path = tmp_dir / "metadata.json"
@@ -426,7 +541,11 @@ def _metadata_via_art_cmd(art_cmd: Path, path: Path) -> ImageMetadata:
             [
                 "export",
                 "--input",
-                str(clip_dir / pattern),
+                input_arg,
+                "--start",
+                "0",
+                "--duration",
+                "1",
                 "--skip-audio",
                 "--skip-look",
                 "--output",
@@ -437,64 +556,105 @@ def _metadata_via_art_cmd(art_cmd: Path, path: Path) -> ImageMetadata:
             cwd=tmp_dir,
         )
         if not meta_path.is_file():
-            raise ImageDecodeError(path, "art-cmd produced no metadata.json")
+            raise ImageDecodeError(err_path, "art-cmd produced no metadata.json")
         try:
-            doc = json.loads(meta_path.read_text())
+            return json.loads(meta_path.read_text())
         except json.JSONDecodeError as e:
-            raise ImageDecodeError(path, f"malformed metadata.json: {e}") from e
+            raise ImageDecodeError(err_path, f"malformed metadata.json: {e}") from e
+
+
+def _metadata_from_export(
+    doc: dict[str, Any], *, frame_count: int | None, fallback: dict[str, Any] | None = None
+) -> ImageMetadata:
     canonical = _canonical_from_metadata_json(doc)
-    resolution = canonical.get("resolution")
+    fb = fallback or {}
+    canonical = merge_canonical(
+        canonical,
+        frame_count=frame_count,
+        # ART-CMD fields win; the container header only fills gaps.
+        timecode=None if canonical["timecode"] else fb.get("timecode"),
+        framerate=None if canonical["framerate"] else fb.get("framerate"),
+    )
     return ImageMetadata(
         colorspace=_ART_SOURCE_COLORSPACE,
         source_colorspace=_ART_SOURCE_COLORSPACE,
         bit_depth=16,
-        resolution=resolution,
+        resolution=canonical.get("resolution"),
         metadata=canonical,
-        raw_header={"art_cmd_export": doc},
+        raw_header={
+            "art_cmd_export": doc,
+            "clip_identity": _clip_identity_from_metadata_json(doc),
+            "frame_count": frame_count,
+        },
     )
+
+
+def _metadata_via_art_cmd(art_cmd: Path, path: Path) -> ImageMetadata:
+    """Clip metadata for an ``.ari``/``.arx`` frame (no pixel decode).
+
+    ``frame_count`` is the number of sibling frame files in the clip directory.
+    """
+    clip_dir, stem_base, ext = _sequence_parts(path)
+    doc = _export_metadata(art_cmd, str(clip_dir / _printf_pattern_for(path)), path)
+    return _metadata_from_export(doc, frame_count=len(_clip_frames(clip_dir, stem_base, ext)))
 
 
 def _metadata_via_art_cmd_mxf(art_cmd: Path, path: Path) -> ImageMetadata:
-    """Export ART-CMD metadata for an MXF-wrapped ARRIRAW clip (single file).
+    """Clip metadata for MXF-wrapped ARRIRAW (no pixel decode).
 
-    Same ``export --skip-audio --skip-look`` invocation and JSON schema as the
-    ``.ari``/``.arx`` path, but ``--input`` is the file directly (no sequence
-    printf pattern).
+    ART-CMD supplies resolution, rate, start timecode and clip identity; ffprobe
+    supplies ``frame_count`` (MXF essence duration) and backs up the timecode.
     """
-    with tempfile.TemporaryDirectory(prefix="forge-io-arri-mxf-meta-") as tmp:
-        tmp_dir = Path(tmp)
-        meta_path = tmp_dir / "metadata.json"
-        _run_art_cmd(
-            art_cmd,
-            [
-                "export",
-                "--input",
-                str(path),
-                "--skip-audio",
-                "--skip-look",
-                "--output",
-                str(meta_path),
-                "--logpath",
-                "",
-            ],
-            cwd=tmp_dir,
-        )
-        if not meta_path.is_file():
-            raise ImageDecodeError(path, "art-cmd produced no metadata.json")
-        try:
-            doc = json.loads(meta_path.read_text())
-        except json.JSONDecodeError as e:
-            raise ImageDecodeError(path, f"malformed metadata.json: {e}") from e
-    canonical = _canonical_from_metadata_json(doc)
-    resolution = canonical.get("resolution")
-    return ImageMetadata(
-        colorspace=_ART_SOURCE_COLORSPACE,
-        source_colorspace=_ART_SOURCE_COLORSPACE,
-        bit_depth=16,
-        resolution=resolution,
-        metadata=canonical,
-        raw_header={"art_cmd_export": doc},
-    )
+    doc = _export_metadata(art_cmd, str(path), path)
+    probed = _mxf_probe_canonical(path)
+    meta = _metadata_from_export(doc, frame_count=probed.get("frame_count"), fallback=probed)
+    meta.raw_header["mxf_timecode"] = probed.get("timecode")
+    return meta
+
+
+_NATIVE_SIZE_CACHE: dict[tuple[str, int, int], tuple[int, int] | None] = {}
+
+
+def _native_resolution(art_cmd: Path, input_arg: str, path: Path) -> tuple[int, int] | None:
+    """Stored ARRIRAW size for a clip, cached per (input, size, mtime) of ``path``.
+
+    ``path`` is the MXF file, or the clip directory for ``.ari``/``.arx``
+    sequences (so every frame of a clip shares one entry).
+
+    ART-CMD's ``--output-width`` would upscale a clip narrower than the target,
+    so a reduced decode needs the native size first; one ``--duration 1``
+    metadata export (~0.1–0.3 s) per clip, then free.
+    """
+    try:
+        st = path.stat()
+        key = (input_arg, st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = (input_arg, -1, -1)
+    if key not in _NATIVE_SIZE_CACHE:
+        doc = _export_metadata(art_cmd, input_arg, path)
+        _NATIVE_SIZE_CACHE[key] = _canonical_from_metadata_json(doc).get("resolution")
+    return _NATIVE_SIZE_CACHE[key]
+
+
+def _size_args(art_cmd: Path, input_arg: str, path: Path, max_size: int | None) -> list[str]:
+    """``--output-width W`` / ``--output-height H`` for a ``max_size`` decode, else ``[]``.
+
+    ART-CMD derives the other edge itself, preserving aspect. Verified on
+    ALEXA 35: 4608×3164 with ``--output-width 1152`` → 1152×791, and decode
+    time roughly halves (0.37 → 0.17 s/frame) since the EXR written and read
+    back is 16× smaller.
+    """
+    if max_size is None:
+        return []
+    native = _native_resolution(art_cmd, input_arg, path)
+    if native is None:
+        return []  # unknown size: decode full, read() box-fits afterwards
+    target = fit_size(*native, max_size)
+    if target == native:
+        return []
+    if native[0] >= native[1]:
+        return ["--output-width", str(target[0])]
+    return ["--output-height", str(target[1])]
 
 
 class ArriRawReader(Reader):
@@ -531,7 +691,7 @@ class ArriRawReader(Reader):
             if self._is_mxf(p):
                 return _metadata_via_art_cmd_mxf(art, p)
             return _metadata_via_art_cmd(art, p)
-        raise ArriSdkUnavailableError(_NO_BACKEND_MSG)
+        raise ArriSdkUnavailableError(_no_backend_msg())
 
     def read_pixels(self, path: Path, **opts: Any) -> ReaderDecode:
         p = path.expanduser().resolve()
@@ -544,9 +704,34 @@ class ArriRawReader(Reader):
         art = _arri_art_path()
         if art is not None:
             if self._is_mxf(p):
-                return _decode_via_art_cmd_mxf(art, p, frame_index=int(opts.get("frame_index", 0)))
-            return _decode_via_art_cmd(art, p)
-        raise ArriSdkUnavailableError(_NO_BACKEND_MSG)
+                return _decode_via_art_cmd_mxf(
+                    art,
+                    p,
+                    frame_index=int(opts.get("frame_index", 0)),
+                    max_size=opts.get("max_size"),
+                )
+            return _decode_via_art_cmd(art, p, max_size=opts.get("max_size"))
+        raise ArriSdkUnavailableError(_no_backend_msg())
+
+    def read_range(self, path: Path, start: int, count: int, **opts: Any) -> Iterator[ReaderDecode]:
+        """MXF: ``count`` frames from ``start`` in one ART-CMD call per 16-frame chunk.
+
+        ``.ari``/``.arx`` are one file per frame — iterate the sequence's paths
+        (``forge_io.open`` does) rather than calling this.
+        """
+        p = path.expanduser().resolve()
+        if not self._is_mxf(p):
+            raise ValueError(".ari/.arx are per-file frames; open the sequence pattern instead")
+        if not p.is_file():
+            raise FileNotFoundError(str(p))
+        if _arri_sdk_available():
+            raise NotImplementedError(
+                "ARRI SDK gate open but pybind11 sibling package is not yet implemented"
+            )
+        art = _arri_art_path()
+        if art is None:
+            raise ArriSdkUnavailableError(_no_backend_msg())
+        return _decode_range_art_cmd_mxf(art, p, start, count, opts.get("max_size"))
 
 
 # Convenience: surface the art-cmd discovery helper for tests / tooling.

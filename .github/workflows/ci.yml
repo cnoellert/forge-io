@@ -5,18 +5,36 @@ on:
     branches: [main, master]
   pull_request:
 
+# CI runs on a plain runner with the PyPI wheels from the [dev] extra
+# (OpenImageIO, opencolorio, av, numpy), which are built to work together.
+# The ASWF ci-vfxall image used before had no OpenImageIO Python binding, and
+# its /usr/local/lib OpenColorIO (2.3, on LD_LIBRARY_PATH) broke the PyPI
+# opencolorio wheel, so it gave no VFX-matched stack anyway. The local `forge`
+# conda env is where the studio's OIIO/OCIO versions are exercised.
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    container:
-      image: aswf/ci-vfxall:2024-clang16
     steps:
       - uses: actions/checkout@v4
-      - name: Install Python tooling
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -e ".[dev]"
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Show the imaging stack
+        run: |
+          python -c "import sys, numpy; print(sys.version); print('numpy', numpy.__version__)"
+          python -c "import OpenImageIO as o; print('OpenImageIO', o.__version__)"
+          python -c "import PyOpenColorIO as c; print('OpenColorIO', c.__version__)"
+          python -c "import av; print('av', av.__version__)"
+          ffmpeg -version | head -1
+      - name: Lint
+        run: python -m ruff check .
       - name: Generate fixtures
-        run: python3 tests/fixtures/generate_fixtures.py
+        run: python tests/fixtures/generate_fixtures.py
       - name: Tests
-        run: python3 -m pytest
+        run: python -m pytest

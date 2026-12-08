@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("PyOpenColorIO")
+pytest.importorskip("PyOpenColorIO", exc_type=ImportError)
 
 from forge_io._color import apply_working_space  # noqa: E402
 

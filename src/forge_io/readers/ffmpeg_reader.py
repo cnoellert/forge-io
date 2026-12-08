@@ -11,9 +11,11 @@ A single **ffmpeg subprocess** decodes one frame to a 16-bit RGB PNG in a temp
 dir; forge-io reads it back via OIIO and returns ``float32 (H, W, 3)``.
 **ffprobe** supplies header metadata (resolution, framerate, pixel aspect,
 timecode, frame count) without decoding pixels. forge-io does **not** bundle
-ffmpeg — both binaries are discovered on ``PATH`` (or via
-``FORGE_FFMPEG_PATH`` / ``FORGE_FFPROBE_PATH``); if neither is found,
-``FFmpegUnavailableError`` names the options.
+ffmpeg — both binaries are discovered via ``FORGE_FFMPEG_PATH`` /
+``FORGE_FFPROBE_PATH`` (authoritative when set), then ``PATH``, then next to the
+running interpreter (a conda env's ``bin``); see ``forge_io._discovery``. If
+none is found, ``FFmpegUnavailableError`` names the options and every location
+searched.
 
 Frame-accurate seeking
 ----------------------
@@ -38,14 +40,14 @@ that want to make their own decision.
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from forge_io._types import UNKNOWN_COLORSPACE, ImageMetadata, merge_canonical
+from forge_io._discovery import find_binary
+from forge_io._resize import fit_size
+from forge_io._types import UNKNOWN_COLORSPACE, ImageMetadata, clip_identity, merge_canonical
 from forge_io.exceptions import FFmpegUnavailableError, ImageDecodeError
 from forge_io.readers._base import Reader, ReaderDecode
 
@@ -72,33 +74,29 @@ _PIX_FMT_BITS = (
     ("16", 16),
 )
 
-_NO_BACKEND_MSG = (
-    "Editorial/delivery container decode requires ffmpeg + ffprobe, which\n"
-    "forge-io does not bundle. Install ffmpeg so both binaries are on PATH\n"
-    f"(Homebrew: `brew install ffmpeg`; conda-forge: `conda install ffmpeg`),\n"
-    f"or point {FORGE_FFMPEG_PATH_ENV} / {FORGE_FFPROBE_PATH_ENV} at them.\n"
-    "Neither is available in this environment."
-)
-
-
-def _resolve_binary(env_var: str, name: str) -> Path | None:
-    """Resolve a binary from ``env_var`` (if set + executable) else ``PATH``."""
-    env_path = os.environ.get(env_var)
-    if env_path:
-        p = Path(env_path).expanduser()
-        if p.is_file() and os.access(p, os.X_OK):
-            return p
-        return None
-    found = shutil.which(name)
-    return Path(found) if found else None
+def _no_backend_msg() -> str:
+    """Actionable error text, including every location discovery checked."""
+    return (
+        "Editorial/delivery container decode requires ffmpeg + ffprobe, which\n"
+        "forge-io does not bundle. Install ffmpeg (Homebrew: `brew install ffmpeg`;\n"
+        "conda-forge: `conda install ffmpeg`) so both binaries are on PATH or next\n"
+        f"to the Python interpreter, or point {FORGE_FFMPEG_PATH_ENV} /\n"
+        f"{FORGE_FFPROBE_PATH_ENV} at them.\n"
+        "ffmpeg searched:\n"
+        f"{find_binary('ffmpeg', FORGE_FFMPEG_PATH_ENV).describe()}\n"
+        "ffprobe searched:\n"
+        f"{find_binary('ffprobe', FORGE_FFPROBE_PATH_ENV).describe()}"
+    )
 
 
 def _ffmpeg_path() -> Path | None:
-    return _resolve_binary(FORGE_FFMPEG_PATH_ENV, "ffmpeg")
+    """ffmpeg via ``FORGE_FFMPEG_PATH`` → PATH → interpreter dirs (see ``_discovery``)."""
+    return find_binary("ffmpeg", FORGE_FFMPEG_PATH_ENV).path
 
 
 def _ffprobe_path() -> Path | None:
-    return _resolve_binary(FORGE_FFPROBE_PATH_ENV, "ffprobe")
+    """ffprobe via ``FORGE_FFPROBE_PATH`` → PATH → interpreter dirs (see ``_discovery``)."""
+    return find_binary("ffprobe", FORGE_FFPROBE_PATH_ENV).path
 
 
 def _ffmpeg_available() -> bool:
@@ -210,6 +208,18 @@ def _frame_count(
     return None
 
 
+def _tag(vstream: dict[str, Any], doc: dict[str, Any], key: str) -> str | None:
+    """A string tag from the video stream, else any other stream, else the format."""
+    streams = [vstream] + [s for s in doc.get("streams") or [] if isinstance(s, dict)]
+    for tags in [s.get("tags") or {} for s in streams] + [
+        (doc.get("format") or {}).get("tags") or {}
+    ]:
+        v = tags.get(key)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
 def _timecode(vstream: dict[str, Any], doc: dict[str, Any]) -> str | None:
     """Prefer the stream timecode tag, fall back to the container/format tag."""
     for tags in (vstream.get("tags") or {}, (doc.get("format") or {}).get("tags") or {}):
@@ -245,9 +255,11 @@ def _canonical_and_raw(
         pixel_aspect=pixel_aspect,
         timecode=timecode,
         framerate=framerate,
+        frame_count=frame_count,
     )
     raw: dict[str, Any] = {
         "ffprobe": doc,
+        "clip_identity": clip_identity(reel_name=_tag(vstream, doc, "reel_name")),
         "frame_count": frame_count,
         "fps": framerate,
         "codec_name": vstream.get("codec_name"),
@@ -260,10 +272,23 @@ def _canonical_and_raw(
     return canonical, resolution, bit_depth, raw
 
 
-def _decode_frame(ffmpeg: Path, path: Path, frame_index: int, out_png: Path) -> None:
-    """Decode-from-head to ``out_png`` the first frame with ``n >= frame_index``."""
+def _decode_frame(
+    ffmpeg: Path,
+    path: Path,
+    frame_index: int,
+    out_png: Path,
+    size: tuple[int, int] | None = None,
+) -> None:
+    """Decode-from-head to ``out_png`` the first frame with ``n >= frame_index``.
+
+    ``size`` (w, h) adds an area-averaging ``scale`` to the filter chain, so the
+    downscale happens inside the decode and the PNG round-trip is small.
+    """
     if frame_index < 0:
         raise ValueError(f"frame_index must be >= 0, got {frame_index}")
+    vf = f"select=gte(n\\,{frame_index})"
+    if size is not None:
+        vf += f",scale={size[0]}:{size[1]}:flags=area"
     _run(
         [
             str(ffmpeg),
@@ -272,7 +297,7 @@ def _decode_frame(ffmpeg: Path, path: Path, frame_index: int, out_png: Path) -> 
             "-i",
             str(path),
             "-vf",
-            f"select=gte(n\\,{frame_index})",
+            vf,
             "-frames:v",
             "1",
             "-fps_mode",
@@ -308,13 +333,18 @@ def _read_decoded_png(png_path: Path) -> tuple[Any, tuple[int, int]]:
     return arr, (w, h)
 
 
-def _decode_via_ffmpeg(ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int) -> ReaderDecode:
+def _decode_via_ffmpeg(
+    ffmpeg: Path, ffprobe: Path, path: Path, frame_index: int, max_size: int | None = None
+) -> ReaderDecode:
     """Decode one frame of a container to ``float32`` RGB, with ffprobe metadata."""
     doc = _probe(ffprobe, path)
-    canonical, _res_probe, bit_depth, raw = _canonical_and_raw(doc, path)
+    canonical, res_probe, bit_depth, raw = _canonical_and_raw(doc, path)
+    target = fit_size(*res_probe, max_size)
     with tempfile.TemporaryDirectory(prefix="forge-io-ffmpeg-") as tmp:
         out_png = Path(tmp) / "frame.png"
-        _decode_frame(ffmpeg, path, frame_index, out_png)
+        _decode_frame(
+            ffmpeg, path, frame_index, out_png, size=None if target == res_probe else target
+        )
         if not out_png.is_file():
             raise ImageDecodeError(path, "ffmpeg produced no output frame")
         pixels, resolution = _read_decoded_png(out_png)
@@ -439,7 +469,7 @@ class FFmpegReader(Reader):
             raise FileNotFoundError(str(p))
         ffprobe = _ffprobe_path()
         if ffprobe is None:
-            raise FFmpegUnavailableError(_NO_BACKEND_MSG)
+            raise FFmpegUnavailableError(_no_backend_msg())
         return _metadata_via_ffprobe(ffprobe, p)
 
     def read_pixels(self, path: Path, **opts: Any) -> ReaderDecode:
@@ -449,8 +479,8 @@ class FFmpegReader(Reader):
             raise FileNotFoundError(str(p))
         ffmpeg, ffprobe = _ffmpeg_path(), _ffprobe_path()
         if ffmpeg is None or ffprobe is None:
-            raise FFmpegUnavailableError(_NO_BACKEND_MSG)
-        return _decode_via_ffmpeg(ffmpeg, ffprobe, p, frame_index)
+            raise FFmpegUnavailableError(_no_backend_msg())
+        return _decode_via_ffmpeg(ffmpeg, ffprobe, p, frame_index, opts.get("max_size"))
 
 
 __all__ = [
